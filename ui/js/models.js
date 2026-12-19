@@ -180,7 +180,11 @@ function renderModelsUI(data) {
 
   const installedCount = (data.installed || []).length;
   state.installedModelsCount = installedCount;
+  state.visionModels = Array.isArray(data.vision_models) ? data.vision_models : [];
   callbacks.onModelsCountChange(installedCount);
+  if (typeof callbacks.onVisionModelsChange === "function") {
+    callbacks.onVisionModelsChange(state.visionModels);
+  }
 
   const diskBanner = $("diskFreeBanner");
   if (diskBanner && typeof data.free_disk_gb === "number") {
@@ -302,18 +306,48 @@ function renderModelsUI(data) {
   const installedHtml = (data.installed || []).map((m) => {
     const confirmId = `model:${m.path}`;
     const showConfirm = pendingInlineDeleteId === confirmId;
+    const isOllama = m.backend === "ollama";
+    const isLlamaCpp = m.backend === "llamacpp";
+    const isVision = Boolean(m.vision);
+    const isMmproj = Boolean(m.is_mmproj || /mmproj/i.test(m.filename || "") || m.arch === "clip");
+    const isUnsupported = !isMmproj && m.supported === false;
+    const badgeHtml = isMmproj
+      ? ` <span class="fit-badge fit-stream">Vision projector</span>`
+      : isVision
+        ? ` <span class="fit-badge fit-smooth">Vision</span>`
+        : isUnsupported
+          ? ` <span class="fit-badge fit-heavy">Unsupported: ${escapeHtml(m.arch || "unknown")}</span>`
+          : "";
+    const runtimeBadge = isOllama
+      ? ` <span class="fit-badge fit-stream">Ollama</span>`
+      : isLlamaCpp
+        ? ` <span class="fit-badge fit-stream">llama.cpp</span>`
+        : "";
+    const metaExtra = isMmproj
+      ? " · Helper file (paired automatically with matching vision model)"
+      : isLlamaCpp && isVision
+        ? ` · Vision + Chat via llama.cpp (paired: ${escapeHtml(m.mmproj_name || "mmproj")})`
+        : isLlamaCpp
+          ? ` · Text chat via llama.cpp (${escapeHtml(m.arch || "gguf")})`
+          : isOllama && isVision
+            ? " · Local Vision + Chat (supports photos directly)"
+            : isOllama
+              ? " · Local Ollama model"
+              : isUnsupported
+                ? " · Unsupported architecture"
+                : "";
     return `
       <div class="model-item" style="flex-direction:column; align-items:stretch; gap:6px;">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
           <div style="min-width:0;">
-            <div class="setting-label">${escapeHtml(m.filename)}</div>
-            <div class="model-meta">${m.size_gb} GB</div>
+            <div class="setting-label">${escapeHtml(m.filename)}${badgeHtml}${runtimeBadge}</div>
+            <div class="model-meta">${m.size_gb} GB${metaExtra}</div>
           </div>
           <div style="display:flex; gap:6px; flex-shrink:0;">
             ${m.active
               ? `<span class="status-pill ready"><span class="status-dot"></span>Active</span>`
-              : `<button class="btn-mini" type="button" data-switch-model="${escapeHtml(m.path)}">Load</button>
-                 <button class="dl-icon-btn danger" type="button" data-ask-del-model="${escapeHtml(m.path)}" title="Delete model file">Delete</button>`}
+              : `${(isMmproj || isUnsupported) ? "" : `<button class="btn-mini" type="button" data-switch-model="${escapeHtml(m.path)}">Load</button>`}
+                 ${isOllama ? "" : `<button class="dl-icon-btn danger" type="button" data-ask-del-model="${escapeHtml(m.path)}" title="Delete model file">Delete</button>`}`}
           </div>
         </div>
         ${showConfirm ? `
@@ -436,14 +470,14 @@ async function populateQuickModels() {
   try {
     const result = await apiFetch("/api/models", { etagKey: "models" });
     if (!result.ok || !result.data) return;
-    const inst = result.data.installed || [];
+    const inst = (result.data.installed || []).filter((m) => !m.is_mmproj && !/mmproj/i.test(m.filename || "") && m.supported !== false);
     if (inst.length === 0) {
-      quickModelList.innerHTML = `<div class="mem-empty" style="padding:6px 8px;">No GGUF models installed yet.</div>`;
+      quickModelList.innerHTML = `<div class="mem-empty" style="padding:6px 8px;">No chat models installed yet.</div>`;
       return;
     }
     quickModelList.innerHTML = inst.map((m) => `
       <button class="model-switcher-item" type="button" data-quick-switch="${escapeHtml(m.path)}">
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(m.filename)}</span>
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(m.filename)}${m.vision ? ` <span class="fit-badge fit-smooth" style="font-size:10px; padding:1px 5px; margin-left:4px;">Vision</span>` : ""}</span>
         <span class="model-meta">${m.active ? "Active" : `${m.size_gb} GB`}</span>
       </button>
     `).join("");
@@ -636,9 +670,17 @@ export function initModelsBindings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
     });
+    const d = await res.json().catch(() => ({}));
     await callbacks.fetchStatus();
     await loadModels({ forceRender: true });
-    if (res.ok) composerStatus.textContent = "Model switched!";
+    if (res.ok) {
+      composerStatus.textContent = "Model switched!";
+      toast("Model switched!");
+    } else {
+      const msg = d.error || "Could not switch model.";
+      composerStatus.textContent = msg;
+      toast(msg, { type: "error", durationMs: 6500 });
+    }
   });
 
   $("catalogModelsList").addEventListener("click", async (e) => {
@@ -683,8 +725,16 @@ export function initModelsBindings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
     });
+    const d = await res.json().catch(() => ({}));
     await callbacks.fetchStatus();
-    if (res.ok) composerStatus.textContent = "Model switched!";
+    if (res.ok) {
+      composerStatus.textContent = "Model switched!";
+      toast("Model switched!");
+    } else {
+      const msg = d.error || "Could not switch model.";
+      composerStatus.textContent = msg;
+      toast(msg, { type: "error", durationMs: 6500 });
+    }
   });
   $("quickBrowseModelsBtn").addEventListener("click", () => {
     closeModelSwitcherMenu();

@@ -8,6 +8,7 @@ export const state = {
   activeChatId: null,
   activeRequestId: null,
   supportsVision: false,
+  visionModels: [],
   installedModelsCount: null, // null until /api/models responds
   modelName: "Qwen3-30B-A3B",
   uiPrefs: {

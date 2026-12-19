@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
 import webbrowser
 import zlib
@@ -388,9 +390,209 @@ OPT_PRESETS = {
 }
 
 
+_GGUF_ARCH_CACHE: Dict[Tuple[str, int, int], str] = {}
+SUPPORTED_GGUF_ARCHS = {"qwen3moe"}
+OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+OLLAMA_PREFIX = "ollama:"
+LLAMACPP_BIN_DIR = ROOT_DIR / "bin" / "llama_cpp"
+_SIZE_TOKEN_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?b)(?![a-z0-9])", re.IGNORECASE)
+
+
+def _find_llama_server_exe() -> Optional[str]:
+    direct = LLAMACPP_BIN_DIR / "llama-server.exe"
+    if direct.exists():
+        return str(direct)
+    bin_root = ROOT_DIR / "bin"
+    if bin_root.exists():
+        hits = sorted(bin_root.rglob("llama-server.exe"))
+        if hits:
+            return str(hits[0])
+    return shutil.which("llama-server")
+
+
+def _extract_model_family_tokens(stem: str) -> Tuple[Optional[str], set]:
+    low = re.sub(r"[^a-z0-9.]+", "-", stem.lower())
+    m_sz = _SIZE_TOKEN_RE.search(low)
+    size_tok = m_sz.group(1).lower() if m_sz else None
+    ignore = {
+        "mmproj", "instruct", "chat", "it", "gguf", "q2", "q3", "q4", "q5", "q6", "q8",
+        "k", "m", "s", "l", "xl", "xs", "xxs", "0", "f16", "f32", "bf16", "ud", "iq2", "iq3", "iq4",
+        "a3b", "2507", "2508", "model",
+    }
+    toks = {t for t in low.split("-") if t and t not in ignore and not _SIZE_TOKEN_RE.fullmatch(t)}
+    return size_tok, toks
+
+
+def _find_matching_mmproj(model_path: Path) -> Optional[Path]:
+    """Finds a compatible mmproj-*.gguf in the same directory without mixing model sizes."""
+    folder = model_path.parent
+    if not folder.exists():
+        return None
+    m_size, m_toks = _extract_model_family_tokens(model_path.stem)
+    if not m_toks:
+        return None
+    best_path: Optional[Path] = None
+    best_score = 0
+    for cand in sorted(folder.glob("*.gguf")):
+        if not _is_mmproj_gguf(cand):
+            continue
+        c_size, c_toks = _extract_model_family_tokens(cand.stem)
+        # Never pair e.g. a 30B mmproj with a 4B model!
+        if m_size and c_size and m_size != c_size:
+            continue
+        if m_size and not c_size:
+            continue
+        overlap = len(m_toks & c_toks)
+        if overlap == 0:
+            continue
+        score = overlap * 10 + (5 if (m_size and c_size == m_size) else 0)
+        if "q8_0" in cand.name.lower() and "q8_0" in model_path.name.lower():
+            score += 3
+        elif "f16" in cand.name.lower():
+            score += 1
+        if score > best_score:
+            best_score = score
+            best_path = cand
+    return best_path
+
+
+def _load_attachment_image_data_url(att: Dict[str, Any]) -> Optional[str]:
+    """Loads a data:image/...;base64,... URL strictly from attachments/ (or safe inline fallback)."""
+    att_id = str(att.get("attachment_id") or "").strip()
+    if not att_id:
+        raw_url = str(att.get("url") or "").strip()
+        if raw_url.startswith("/api/attachments/"):
+            att_id = raw_url[len("/api/attachments/"):].strip()
+    if att_id:
+        safe_path, _ = _resolve_safe_child(ATTACHMENTS_DIR, att_id)
+        if safe_path is not None and safe_path.exists() and safe_path.is_file():
+            ext = safe_path.suffix.lower()
+            mime = ALLOWED_ATTACHMENT_EXTS.get(ext)
+            if mime and "svg" not in mime:
+                b64 = base64.b64encode(safe_path.read_bytes()).decode("ascii")
+                return f"data:{mime};base64,{b64}"
+    data_url = str(att.get("dataUrl") or "").strip()
+    if data_url.startswith("data:image/") and ";base64," in data_url and "svg" not in data_url.split(";", 1)[0].lower():
+        return data_url
+    return None
+
+
+def _find_ollama_exe() -> Optional[str]:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    win_default = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+    if win_default.exists():
+        return str(win_default)
+    return None
+
+
+def _ollama_http_json(method: str, path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 4.0) -> Dict[str, Any]:
+    url = OLLAMA_BASE_URL + path
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _ollama_is_up(timeout: float = 0.8) -> bool:
+    try:
+        _ollama_http_json("GET", "/api/tags", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _is_ollama_target(target: str) -> bool:
+    return str(target or "").strip().lower().startswith(OLLAMA_PREFIX)
+
+
+def _ollama_model_name(target: str) -> str:
+    s = str(target or "").strip()
+    return s[len(OLLAMA_PREFIX):].strip() if s.lower().startswith(OLLAMA_PREFIX) else s
+
+
+def _load_attachment_image_b64(att: Dict[str, Any]) -> Optional[str]:
+    """Loads raw base64 image bytes for a vision model from disk (or inline fallback)."""
+    att_id = str(att.get("attachment_id") or "").strip()
+    if not att_id:
+        raw_url = str(att.get("url") or "").strip()
+        if raw_url.startswith("/api/attachments/"):
+            att_id = raw_url[len("/api/attachments/"):].strip()
+    if att_id:
+        safe_path, _ = _resolve_safe_child(ATTACHMENTS_DIR, att_id)
+        if safe_path is not None and safe_path.exists() and safe_path.is_file():
+            if safe_path.suffix.lower() in ALLOWED_ATTACHMENT_EXTS:
+                return base64.b64encode(safe_path.read_bytes()).decode("ascii")
+    data_url = str(att.get("dataUrl") or "").strip()
+    if data_url.startswith("data:image/") and ";base64," in data_url:
+        mime_part, b64_part = data_url.split(";base64,", 1)
+        if "svg" in mime_part.lower():
+            return None
+        return b64_part.strip() or None
+    return None
+
+
+def _is_mmproj_gguf(path: Path) -> bool:
+    return "mmproj" in path.name.lower()
+
+
+def _peek_gguf_arch(path: Path) -> str:
+    """Reads general.architecture from a GGUF header (cached by path/size/mtime)."""
+    try:
+        st = path.stat()
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return "unknown"
+    cached = _GGUF_ARCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    arch = "unknown"
+    try:
+        from engine.gguf_loader import GGUFMmapFile
+        gf = GGUFMmapFile(path)
+        try:
+            raw_arch = gf.metadata.get("general.architecture")
+            if raw_arch:
+                arch = str(raw_arch).strip().lower()
+        finally:
+            try:
+                gf.close()
+            except Exception:
+                pass
+    except Exception:
+        arch = "unknown"
+    _GGUF_ARCH_CACHE[key] = arch
+    return arch
+
+
+def _validate_switch_target(path: Path) -> Tuple[bool, str, str]:
+    """Returns (ok, arch, error_message) without unloading the active model."""
+    if not path.exists():
+        return False, "missing", f"Model file not found: {path}"
+    if _is_mmproj_gguf(path):
+        return False, "clip", "This is a vision projector (mmproj) file, not a standalone chat model."
+    arch = _peek_gguf_arch(path)
+    if arch == "clip":
+        return False, arch, "This is a vision projector (clip) file, not a standalone chat model."
+    if arch in SUPPORTED_GGUF_ARCHS:
+        return True, arch, ""
+    if arch != "unknown" and _find_llama_server_exe():
+        return True, arch, ""
+    return (
+        False,
+        arch,
+        f"Unsupported model architecture '{arch}'. Install llama-server.exe in bin/llama_cpp/ to run non-qwen3moe GGUF models.",
+    )
+
+
 def find_30b_gguf() -> Path:
     if DEFAULT_30B_DIR.exists():
-        matches = sorted(DEFAULT_30B_DIR.glob("Qwen3-30B-A3B-*.gguf"))
+        matches = [p for p in sorted(DEFAULT_30B_DIR.glob("Qwen3-30B-A3B-*.gguf")) if not _is_mmproj_gguf(p)]
         if matches:
             return matches[0]
     return DEFAULT_30B_DIR / "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf"
@@ -541,6 +743,23 @@ class EngineState:
         self.is_first_turn: bool = True
         self.session_turns: List[Tuple[str, str]] = []
 
+        # Triple backend state: "moe" (custom 3-Tier Qwen3MoE) | "ollama" | "llamacpp" (llama-server.exe)
+        self.backend: str = "moe"
+        self.ollama_model: Optional[str] = None
+        self.supports_vision: bool = False
+        self.ollama_messages: List[Dict[str, Any]] = []
+        self._ollama_exe: Optional[str] = _find_ollama_exe()
+        self._ollama_proc: Optional[subprocess.Popen] = None
+        self._ollama_lock = threading.Lock()
+        self._ollama_models_cache: List[Dict[str, Any]] = []
+        self._ollama_vision_cache: Dict[str, Tuple[bool, str]] = {}
+        self._ollama_last_probe: float = 0.0
+        self._llamacpp_exe: Optional[str] = _find_llama_server_exe()
+        self._llamacpp_proc: Optional[subprocess.Popen] = None
+        self._llamacpp_port: Optional[int] = None
+        self._llamacpp_mmproj: Optional[Path] = None
+        self._llamacpp_log_tail: List[str] = []
+
         self.status: str = "loading"  # "loading" | "ready" | "generating" | "error"
         self.error_msg: Optional[str] = None
         self._version_lock = threading.Lock()
@@ -592,6 +811,121 @@ class EngineState:
             "error_detail": None,
         }
         self._restore_paused_download()
+        if self._ollama_exe:
+            threading.Thread(target=self._discover_ollama_bg, daemon=True, name="ollama-discover").start()
+
+    def _ensure_ollama_running(self, wait_s: float = 10.0) -> bool:
+        if _ollama_is_up():
+            return True
+        if not self._ollama_exe:
+            self._ollama_exe = _find_ollama_exe()
+        if not self._ollama_exe:
+            return False
+        with self._ollama_lock:
+            if _ollama_is_up():
+                return True
+            try:
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                self._ollama_proc = subprocess.Popen(
+                    [self._ollama_exe, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                )
+            except Exception:
+                return False
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            if _ollama_is_up(timeout=0.6):
+                return True
+            time.sleep(0.35)
+        return False
+
+    def _ollama_model_caps(self, name: str, digest: str = "") -> Tuple[bool, str]:
+        cache_key = f"{name}:{digest}"
+        cached = self._ollama_vision_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        has_vision = False
+        arch = "ollama"
+        try:
+            info = _ollama_http_json("POST", "/api/show", {"name": name}, timeout=5.0)
+            caps = [str(c).lower() for c in (info.get("capabilities") or [])]
+            has_vision = "vision" in caps
+            details = info.get("model_info") or {}
+            if isinstance(details, dict):
+                raw_arch = details.get("general.architecture")
+                if raw_arch:
+                    arch = str(raw_arch).strip().lower()
+            if not has_vision and any(k in name.lower() for k in ("-vl", "vl:", "llava", "moondream", "minicpm-v", "gemma3", "qwen3.5")):
+                if info.get("projector_info"):
+                    has_vision = True
+        except Exception:
+            pass
+        result = (has_vision, arch)
+        self._ollama_vision_cache[cache_key] = result
+        return result
+
+    def _refresh_ollama_models(self, auto_start: bool = False, max_age_s: float = 15.0) -> List[Dict[str, Any]]:
+        now = time.time()
+        if not auto_start and (now - self._ollama_last_probe) < max_age_s:
+            return list(self._ollama_models_cache)
+        self._ollama_last_probe = now
+        if auto_start and not self._ensure_ollama_running():
+            return list(self._ollama_models_cache)
+        if not _ollama_is_up(timeout=0.5):
+            return list(self._ollama_models_cache)
+        out: List[Dict[str, Any]] = []
+        try:
+            tags = _ollama_http_json("GET", "/api/tags", timeout=3.0)
+            for m in tags.get("models") or []:
+                mname = str(m.get("name") or "").strip()
+                if not mname:
+                    continue
+                digest = str(m.get("digest") or "")[:16]
+                has_vision, arch = self._ollama_model_caps(mname, digest)
+                out.append({
+                    "filename": mname,
+                    "path": f"{OLLAMA_PREFIX}{mname}",
+                    "backend": "ollama",
+                    "size_gb": round(float(m.get("size") or 0) / (1024 ** 3), 2),
+                    "active": (self.backend == "ollama" and self.ollama_model == mname),
+                    "is_mmproj": False,
+                    "arch": arch,
+                    "vision": has_vision,
+                    "supported": True,
+                })
+        except Exception:
+            return list(self._ollama_models_cache)
+        changed = (
+            [(x["path"], x["vision"]) for x in out]
+            != [(x["path"], x["vision"]) for x in self._ollama_models_cache]
+        )
+        self._ollama_models_cache = out
+        if changed:
+            self._bump_models_version()
+        return list(out)
+
+    def _discover_ollama_bg(self):
+        try:
+            if not self._ensure_ollama_running(wait_s=8.0):
+                return
+            self._refresh_ollama_models(auto_start=False, max_age_s=0.0)
+        except Exception:
+            pass
+
+    def _ollama_unload_model(self, model_name: Optional[str]):
+        if not model_name or not _ollama_is_up(timeout=0.8):
+            return
+        try:
+            _ollama_http_json(
+                "POST",
+                "/api/generate",
+                {"model": model_name, "keep_alive": 0},
+                timeout=6.0,
+            )
+        except Exception:
+            pass
 
     def _bump_status_version(self) -> int:
         with self._version_lock:
@@ -763,7 +1097,7 @@ class EngineState:
             elif kind == "switch_model":
                 _, new_path, done_ev, result_box = item
                 try:
-                    self._switch_model_worker(Path(new_path))
+                    self._switch_model_worker(str(new_path))
                     result_box["ok"] = True
                 except Exception as exc:
                     result_box["ok"] = False
@@ -771,13 +1105,76 @@ class EngineState:
                 finally:
                     done_ev.set()
 
-    def _switch_model_worker(self, new_path: Path):
-        if not new_path.exists():
-            raise FileNotFoundError(f"Model file not found: {new_path}")
+    def _switch_model_worker(self, target: str):
+        target_str = str(target or "").strip()
+        if _is_ollama_target(target_str):
+            ollama_name = _ollama_model_name(target_str)
+            if not ollama_name:
+                raise ValueError("Ollama model name is required.")
+            with self.gen_lock:
+                self.status = "loading"
+                self.error_msg = None
+                self._bump_status_version()
+                try:
+                    if not self._ensure_ollama_running(wait_s=12.0):
+                        raise RuntimeError("Ollama server could not be started on 127.0.0.1:11434.")
+                    models = self._refresh_ollama_models(auto_start=False, max_age_s=0.0)
+                    match = next((m for m in models if m["filename"] == ollama_name), None)
+                    if match is None:
+                        raise FileNotFoundError(f"Ollama model '{ollama_name}' is not installed.")
+                    # Unload 3-Tier MoE CUDA model first so RTX 3050 has full VRAM for vision model
+                    if self.model is not None:
+                        try:
+                            self.memory.record_turns_summary(self.session_turns)
+                        except Exception:
+                            pass
+                        try:
+                            self.model.close()
+                        except Exception:
+                            pass
+                        self.model = None
+                        self.planner = None
+                        self.kv_cache = None
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    if self.backend == "ollama" and self.ollama_model and self.ollama_model != ollama_name:
+                        self._ollama_unload_model(self.ollama_model)
+                    self._stop_llamacpp_server()
+                    self.backend = "ollama"
+                    self.ollama_model = ollama_name
+                    self.model_name = ollama_name
+                    self.supports_vision = bool(match.get("vision", False))
+                    self.ollama_messages.clear()
+                    self.is_first_turn = True
+                    self.status = "ready"
+                    self.error_msg = None
+                    self._bump_status_version()
+                    self._bump_models_version()
+                    print(f"[WebUI] Ollama model ready: {ollama_name} (vision={self.supports_vision})")
+                except Exception as exc:
+                    self.status = "error"
+                    self.error_msg = f"{type(exc).__name__}: {exc}"
+                    self._bump_status_version()
+                    self._bump_models_version()
+                    print(f"[WebUI] Ollama switch failed: {self.error_msg}")
+                    raise
+            return
+
+        new_path = Path(target_str)
+        ok, arch, err_msg = _validate_switch_target(new_path)
+        if not ok:
+            if not new_path.exists():
+                raise FileNotFoundError(err_msg)
+            raise ValueError(err_msg)
         with self.gen_lock:
             self.status = "loading"
             self.error_msg = None
             self._bump_status_version()
+            if self.backend == "ollama" and self.ollama_model:
+                self._ollama_unload_model(self.ollama_model)
+                self.ollama_model = None
+                self.ollama_messages.clear()
+            self._stop_llamacpp_server()
             if self.model is not None:
                 try:
                     self.memory.record_turns_summary(self.session_turns)
@@ -796,30 +1193,525 @@ class EngineState:
 
             self.gguf_path = new_path
             self.model_name = new_path.stem
-            model = Qwen3MoeTieredModel(
-                gguf_path=new_path,
-                hot_experts=self.max_hot_cap or 2000,
-                warm_experts=self.max_warm_cap or 2000,
-                prewarm=self.args.preload,
-            )
-            planner = CPUExpertPlanner(
-                num_layers=model.cfg.num_layers,
-                num_experts=model.cfg.num_experts,
-                expert_mb=model.store.expert_mb,
-                profile_path=self.profile_path,
-                max_hot_cap=self.max_hot_cap,
-                max_warm_cap=self.max_warm_cap,
-                vram_safety_headroom_gb=self.vram_headroom_gb,
-                ram_safety_headroom_gb=self.ram_headroom_gb,
-            )
-            model.store.enable_lookahead = self.lookahead
-            self.model = model
-            self.planner = planner
-            self.kv_cache = Qwen3KVCache(model.cfg.num_layers)
-            self.is_first_turn = True
-            self.status = "ready"
-            self._bump_status_version()
-            self._bump_models_version()
+            if arch not in SUPPORTED_GGUF_ARCHS:
+                # Route non-qwen3moe GGUFs (qwen3vl, gemma3, llama, etc.) to llama-server.exe
+                mmproj = _find_matching_mmproj(new_path)
+                try:
+                    self._start_llamacpp_server(new_path, mmproj)
+                    self.backend = "llamacpp"
+                    self.supports_vision = (mmproj is not None)
+                    self.ollama_messages.clear()
+                    self.is_first_turn = True
+                    self.status = "ready"
+                    self.error_msg = None
+                    self._bump_status_version()
+                    self._bump_models_version()
+                    print(f"[WebUI] llama.cpp ready: {new_path.name} (vision={self.supports_vision}, mmproj={mmproj.name if mmproj else None})")
+                except Exception as exc:
+                    self.status = "error"
+                    self.error_msg = f"{type(exc).__name__}: {exc}"
+                    self._bump_status_version()
+                    self._bump_models_version()
+                    print(f"[WebUI] llama.cpp switch failed: {self.error_msg}")
+                    raise
+                return
+
+            self.backend = "moe"
+            self.supports_vision = False
+            try:
+                model = Qwen3MoeTieredModel(
+                    gguf_path=new_path,
+                    hot_experts=self.max_hot_cap or 2000,
+                    warm_experts=self.max_warm_cap or 2000,
+                    prewarm=self.args.preload,
+                )
+                planner = CPUExpertPlanner(
+                    num_layers=model.cfg.num_layers,
+                    num_experts=model.cfg.num_experts,
+                    expert_mb=model.store.expert_mb,
+                    profile_path=self.profile_path,
+                    max_hot_cap=self.max_hot_cap,
+                    max_warm_cap=self.max_warm_cap,
+                    vram_safety_headroom_gb=self.vram_headroom_gb,
+                    ram_safety_headroom_gb=self.ram_headroom_gb,
+                )
+                model.store.enable_lookahead = self.lookahead
+                self.model = model
+                self.planner = planner
+                self.kv_cache = Qwen3KVCache(model.cfg.num_layers)
+                self.is_first_turn = True
+                self.status = "ready"
+                self.error_msg = None
+                self._bump_status_version()
+                self._bump_models_version()
+            except Exception as exc:
+                self.status = "error"
+                self.error_msg = f"{type(exc).__name__}: {exc}"
+                self._bump_status_version()
+                self._bump_models_version()
+                print(f"[WebUI] Model switch failed: {self.error_msg}")
+                raise
+
+    def _stop_llamacpp_server(self):
+        proc = self._llamacpp_proc
+        self._llamacpp_proc = None
+        self._llamacpp_port = None
+        self._llamacpp_mmproj = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _start_llamacpp_server(self, model_path: Path, mmproj_path: Optional[Path]) -> int:
+        exe = self._llamacpp_exe or _find_llama_server_exe()
+        if not exe:
+            raise RuntimeError("llama-server.exe not found in bin/llama_cpp/ or PATH.")
+        self._llamacpp_exe = exe
+        self._stop_llamacpp_server()
+        port = find_free_port(preferred=8081, host="127.0.0.1")
+        cmd = [
+            exe,
+            "-m", str(model_path),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "-c", "4096",
+            "--jinja",
+            "--no-webui",
+        ]
+        if mmproj_path is not None and mmproj_path.exists():
+            cmd.extend(["--mmproj", str(mmproj_path)])
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._llamacpp_log_tail = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creation_flags,
+        )
+        self._llamacpp_proc = proc
+        self._llamacpp_port = port
+        self._llamacpp_mmproj = mmproj_path
+
+        def _drain_logs(p: subprocess.Popen):
+            try:
+                assert p.stdout is not None
+                for ln in p.stdout:
+                    s = ln.rstrip()
+                    if s:
+                        self._llamacpp_log_tail.append(s)
+                        if len(self._llamacpp_log_tail) > 40:
+                            self._llamacpp_log_tail.pop(0)
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_logs, args=(proc,), daemon=True, name="llamacpp-log").start()
+
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = "\n".join(self._llamacpp_log_tail[-12:])
+                self._stop_llamacpp_server()
+                raise RuntimeError(f"llama-server exited early (code {proc.returncode}).\n{tail}".strip())
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
+                    if resp.status == 200:
+                        return port
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        tail = "\n".join(self._llamacpp_log_tail[-12:])
+        self._stop_llamacpp_server()
+        raise RuntimeError(f"llama-server did not become ready within 120s.\n{tail}".strip())
+
+    def _run_llamacpp_chat_job(
+        self,
+        prompt: str,
+        display_text: str,
+        attachments_meta: List[Dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+        _emit,
+    ):
+        port = self._llamacpp_port
+        if not port or self._llamacpp_proc is None or self._llamacpp_proc.poll() is not None:
+            raise RuntimeError("llama-server is not running. Click Load on the model again.")
+
+        image_urls: List[str] = []
+        for att in attachments_meta:
+            if isinstance(att, dict) and att.get("kind") == "image":
+                data_url = _load_attachment_image_data_url(att)
+                if data_url:
+                    image_urls.append(data_url)
+
+        if image_urls and not self.supports_vision:
+            _emit({
+                "type": "notice",
+                "text": f"{self.model_name} has no matching mmproj vision projector; sending text only.",
+            })
+            image_urls = []
+
+        new_facts = self.memory.extract_and_store(display_text or prompt)
+        if new_facts:
+            _emit({"type": "memory_saved", "facts": new_facts})
+
+        base_prompt = self.system_prompt
+        if self.is_first_turn and self.loaded_chat_context:
+            base_prompt = f"{self.system_prompt}\n\nEarlier messages in this conversation (for continuity):\n{self.loaded_chat_context}"
+        system_prompt = self.memory.build_system_prompt(base_prompt=base_prompt)
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        messages.extend(self.ollama_messages[-12:])
+        if image_urls:
+            content_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for url in image_urls:
+                content_parts.append({"type": "image_url", "image_url": {"url": url}})
+            messages.append({"role": "user", "content": content_parts})
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        payload: Dict[str, Any] = {
+            "messages": messages,
+            "stream": True,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "top_p": float(self.top_p),
+            "top_k": int(self.top_k),
+            "repeat_penalty": float(self.repetition_penalty),
+        }
+
+        _emit({"type": "phase", "phase": "thinking_prefill"})
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t_start = time.perf_counter()
+        t_first = None
+        reply_chunks: List[str] = []
+        decode_tokens = 0
+        prompt_tokens = 0
+        prefill_ms = 0.0
+        decode_ms = 0.0
+        stopped = False
+        sent_prefill_phase = False
+
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            for raw_line in resp:
+                if self.stop_event.is_set():
+                    stopped = True
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(body)
+                except Exception:
+                    continue
+                if chunk.get("error"):
+                    err_obj = chunk["error"]
+                    raise RuntimeError(err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj))
+                timings = chunk.get("timings")
+                if isinstance(timings, dict):
+                    if timings.get("prompt_n") is not None:
+                        prompt_tokens = int(timings["prompt_n"])
+                    if timings.get("prompt_ms") is not None:
+                        prefill_ms = float(timings["prompt_ms"])
+                    if timings.get("predicted_n") is not None:
+                        decode_tokens = int(timings["predicted_n"])
+                    if timings.get("predicted_ms") is not None:
+                        decode_ms = float(timings["predicted_ms"])
+                choices = chunk.get("choices") or []
+                delta = ""
+                if choices:
+                    d_obj = choices[0].get("delta") or {}
+                    delta = str(d_obj.get("content") or "")
+                now = time.perf_counter()
+                if not sent_prefill_phase and delta:
+                    sent_prefill_phase = True
+                    t_first = now
+                    prefill_ms = prefill_ms or (now - t_start) * 1000.0
+                    _emit({
+                        "type": "phase",
+                        "phase": "prefill",
+                        "prefill_ms": round(prefill_ms, 1),
+                        "prompt_tokens": prompt_tokens,
+                        "context_tokens": prompt_tokens,
+                    })
+                if delta:
+                    reply_chunks.append(delta)
+                    decode_tokens += 1 if not isinstance(timings, dict) else 0
+                    live_decode_ms = max(1.0, (now - (t_first or t_start)) * 1000.0)
+                    tps = (decode_tokens / (live_decode_ms / 1000.0)) if decode_tokens > 0 else 0.0
+                    _emit({
+                        "type": "token",
+                        "text": delta,
+                        "decode_tokens": decode_tokens,
+                        "decode_ms": round(live_decode_ms, 1),
+                        "tps": round(tps, 2),
+                        "context_tokens": prompt_tokens + decode_tokens,
+                    })
+
+        reply = "".join(reply_chunks)
+        if not decode_ms and t_first is not None:
+            decode_ms = max(1.0, (time.perf_counter() - t_first) * 1000.0)
+        tps = (decode_tokens / (decode_ms / 1000.0)) if decode_ms > 0 and decode_tokens > 0 else 0.0
+        self.session_turns.append((display_text or prompt, reply))
+        self.ollama_messages.append({"role": "user", "content": prompt})
+        self.ollama_messages.append({"role": "assistant", "content": reply})
+        if len(self.ollama_messages) > 24:
+            self.ollama_messages = self.ollama_messages[-24:]
+        self.is_first_turn = False
+        self.loaded_chat_context = ""
+
+        free_v, total_v = get_gpu_vram_gb()
+        telemetry_payload = {
+            "prefill_ms": round(prefill_ms, 1),
+            "decode_ms": round(decode_ms, 1),
+            "decode_tokens": decode_tokens,
+            "prompt_tokens": prompt_tokens,
+            "context_tokens": prompt_tokens + decode_tokens,
+            "tps": round(tps, 2),
+            "vram_alloc_gb": round(max(0.0, total_v - free_v), 2),
+            "vram_peak_gb": round(max(0.0, total_v - free_v), 2),
+            "tiers": None,
+            "cache": {
+                "hot_hits": 0, "warm_hits": 0, "cold_misses": 0,
+                "hot_pct": 0.0, "warm_pct": 0.0, "cold_pct": 0.0,
+                "cpu_avx_hits": 0, "prefetch_hits": 0,
+            },
+            "backend": "llamacpp",
+            "images_sent": len(image_urls),
+        }
+        plan_info_payload = {
+            "category": "vision" if image_urls else "llamacpp",
+            "sub_branch": "vision" if image_urls else "llamacpp",
+            "complexity": "auto",
+            "staged_hot": 0,
+            "staged_warm": 0,
+            "plan_ms": 0.0,
+        }
+        saved_chat = self.chat_history.append_turn(
+            chat_id=self.active_chat_id,
+            user_display=display_text,
+            user_prompt=prompt,
+            assistant_reply=reply,
+            attachments_meta=attachments_meta,
+            plan_info=plan_info_payload,
+            telemetry=telemetry_payload,
+            memory_saved=new_facts,
+            stopped=stopped,
+        )
+        self.active_chat_id = saved_chat["id"]
+        self._bump_status_version()
+        _emit({
+            "type": "done",
+            "stopped": stopped,
+            "reply": reply,
+            "chat_id": saved_chat["id"],
+            "chat_title": saved_chat["title"],
+            "telemetry": telemetry_payload,
+        })
+
+    def _run_ollama_chat_job(
+        self,
+        prompt: str,
+        display_text: str,
+        attachments_meta: List[Dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+        _emit,
+    ):
+        ollama_name = self.ollama_model or ""
+        if not ollama_name:
+            raise RuntimeError("No Ollama model is currently active.")
+        if not self._ensure_ollama_running(wait_s=10.0):
+            raise RuntimeError("Ollama server is not running on 127.0.0.1:11434.")
+
+        images_b64: List[str] = []
+        for att in attachments_meta:
+            if isinstance(att, dict) and att.get("kind") == "image":
+                b64 = _load_attachment_image_b64(att)
+                if b64:
+                    images_b64.append(b64)
+
+        if images_b64 and not self.supports_vision:
+            _emit({
+                "type": "notice",
+                "text": f"{ollama_name} does not advertise vision support; sending text only.",
+            })
+            images_b64 = []
+
+        new_facts = self.memory.extract_and_store(display_text or prompt)
+        if new_facts:
+            _emit({"type": "memory_saved", "facts": new_facts})
+
+        base_prompt = self.system_prompt
+        if self.is_first_turn and self.loaded_chat_context:
+            base_prompt = f"{self.system_prompt}\n\nEarlier messages in this conversation (for continuity):\n{self.loaded_chat_context}"
+        system_prompt = self.memory.build_system_prompt(base_prompt=base_prompt)
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        messages.extend(self.ollama_messages[-12:])
+        user_msg: Dict[str, Any] = {"role": "user", "content": prompt}
+        if images_b64:
+            user_msg["images"] = images_b64
+        messages.append(user_msg)
+
+        payload: Dict[str, Any] = {
+            "model": ollama_name,
+            "messages": messages,
+            "stream": True,
+            "think": False,
+            "keep_alive": "10m",
+            "options": {
+                "temperature": float(temperature),
+                "num_predict": int(max_tokens),
+                "top_p": float(self.top_p),
+                "top_k": int(self.top_k),
+                "repeat_penalty": float(self.repetition_penalty),
+            },
+        }
+
+        _emit({"type": "phase", "phase": "thinking_prefill"})
+        req = urllib.request.Request(
+            f"{OLLAMA_BASE_URL}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t_start = time.perf_counter()
+        t_first = None
+        reply_chunks: List[str] = []
+        decode_tokens = 0
+        prompt_tokens = 0
+        prefill_ms = 0.0
+        decode_ms = 0.0
+        stopped = False
+        sent_prefill_phase = False
+
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            for raw_line in resp:
+                if self.stop_event.is_set():
+                    stopped = True
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except Exception:
+                    continue
+                if chunk.get("error"):
+                    raise RuntimeError(str(chunk["error"]))
+                msg = chunk.get("message") or {}
+                delta = str(msg.get("content") or "")
+                now = time.perf_counter()
+                if not sent_prefill_phase and (delta or chunk.get("done")):
+                    sent_prefill_phase = True
+                    t_first = now
+                    prefill_ms = (now - t_start) * 1000.0
+                    _emit({
+                        "type": "phase",
+                        "phase": "prefill",
+                        "prefill_ms": round(prefill_ms, 1),
+                        "prompt_tokens": prompt_tokens,
+                        "context_tokens": prompt_tokens,
+                    })
+                if delta:
+                    reply_chunks.append(delta)
+                    decode_tokens += 1
+                    decode_ms = max(1.0, (now - (t_first or t_start)) * 1000.0)
+                    tps = decode_tokens / (decode_ms / 1000.0)
+                    _emit({
+                        "type": "token",
+                        "text": delta,
+                        "decode_tokens": decode_tokens,
+                        "decode_ms": round(decode_ms, 1),
+                        "tps": round(tps, 2),
+                        "context_tokens": prompt_tokens + decode_tokens,
+                    })
+                if chunk.get("done"):
+                    if chunk.get("prompt_eval_count"):
+                        prompt_tokens = int(chunk["prompt_eval_count"])
+                    if chunk.get("eval_count"):
+                        decode_tokens = int(chunk["eval_count"])
+                    if chunk.get("prompt_eval_duration"):
+                        prefill_ms = float(chunk["prompt_eval_duration"]) / 1e6
+                    if chunk.get("eval_duration"):
+                        decode_ms = float(chunk["eval_duration"]) / 1e6
+                    break
+
+        reply = "".join(reply_chunks)
+        tps = (decode_tokens / (decode_ms / 1000.0)) if decode_ms > 0 and decode_tokens > 0 else 0.0
+        self.session_turns.append((display_text or prompt, reply))
+        self.ollama_messages.append({"role": "user", "content": prompt})
+        self.ollama_messages.append({"role": "assistant", "content": reply})
+        if len(self.ollama_messages) > 24:
+            self.ollama_messages = self.ollama_messages[-24:]
+        self.is_first_turn = False
+        self.loaded_chat_context = ""
+
+        free_v, total_v = get_gpu_vram_gb()
+        telemetry_payload = {
+            "prefill_ms": round(prefill_ms, 1),
+            "decode_ms": round(decode_ms, 1),
+            "decode_tokens": decode_tokens,
+            "prompt_tokens": prompt_tokens,
+            "context_tokens": prompt_tokens + decode_tokens,
+            "tps": round(tps, 2),
+            "vram_alloc_gb": round(max(0.0, total_v - free_v), 2),
+            "vram_peak_gb": round(max(0.0, total_v - free_v), 2),
+            "tiers": None,
+            "cache": {
+                "hot_hits": 0, "warm_hits": 0, "cold_misses": 0,
+                "hot_pct": 0.0, "warm_pct": 0.0, "cold_pct": 0.0,
+                "cpu_avx_hits": 0, "prefetch_hits": 0,
+            },
+            "backend": "ollama",
+            "images_sent": len(images_b64),
+        }
+        plan_info_payload = {
+            "category": "vision" if images_b64 else "ollama",
+            "sub_branch": "vision" if images_b64 else "ollama",
+            "complexity": "auto",
+            "staged_hot": 0,
+            "staged_warm": 0,
+            "plan_ms": 0.0,
+        }
+        saved_chat = self.chat_history.append_turn(
+            chat_id=self.active_chat_id,
+            user_display=display_text,
+            user_prompt=prompt,
+            assistant_reply=reply,
+            attachments_meta=attachments_meta,
+            plan_info=plan_info_payload,
+            telemetry=telemetry_payload,
+            memory_saved=new_facts,
+            stopped=stopped,
+        )
+        self.active_chat_id = saved_chat["id"]
+        self._bump_status_version()
+        _emit({
+            "type": "done",
+            "stopped": stopped,
+            "reply": reply,
+            "chat_id": saved_chat["id"],
+            "chat_title": saved_chat["title"],
+            "telemetry": telemetry_payload,
+        })
 
     def _run_chat_job(
         self,
@@ -837,6 +1729,27 @@ class EngineState:
             evt_q.put(payload)
 
         try:
+            if self.backend == "ollama":
+                self._run_ollama_chat_job(
+                    prompt=prompt,
+                    display_text=display_text,
+                    attachments_meta=attachments_meta,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    _emit=_emit,
+                )
+                return
+            if self.backend == "llamacpp":
+                self._run_llamacpp_chat_job(
+                    prompt=prompt,
+                    display_text=display_text,
+                    attachments_meta=attachments_meta,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    _emit=_emit,
+                )
+                return
+
             model = self.model
             planner = self.planner
             memory = self.memory
@@ -1037,7 +1950,12 @@ class EngineState:
             })
         finally:
             self.stop_event.clear()
-            if self.model is not None and self.status != "error":
+            has_engine = (
+                (self.backend == "ollama" and bool(self.ollama_model))
+                or (self.backend == "llamacpp" and self._llamacpp_proc is not None and self._llamacpp_proc.poll() is None)
+                or (self.model is not None)
+            )
+            if has_engine and self.status != "error":
                 self.status = "ready"
             self._bump_status_version()
             self.gen_lock.release()
@@ -1091,7 +2009,11 @@ class EngineState:
         context_tokens = 0
         profiles: Dict[str, Dict[str, int]] = {}
 
-        if self.model is not None:
+        if self.backend == "ollama" and self.ollama_model:
+            device = "vision" if self.supports_vision else "ollama"
+        elif self.backend == "llamacpp" and self._llamacpp_proc is not None:
+            device = "vision" if self.supports_vision else "llama.cpp"
+        elif self.model is not None:
             device = self.model.device
             tiers = self.model.store.get_tier_bytes()
         if self.kv_cache is not None:
@@ -1108,10 +2030,11 @@ class EngineState:
             "status": self.status,
             "error": self.error_msg,
             "model_name": self.model_name,
-            "gguf_path": str(self.gguf_path),
+            "backend": self.backend,
+            "gguf_path": f"{OLLAMA_PREFIX}{self.ollama_model}" if (self.backend == "ollama" and self.ollama_model) else str(self.gguf_path),
             "device": device,
             "cuda_available": cuda_ok,
-            "supports_vision": False,
+            "supports_vision": self.supports_vision,
             "hardware": {
                 "free_vram_gb": round(free_vram_gb, 2),
                 "total_vram_gb": round(total_vram_gb, 2),
@@ -1149,8 +2072,9 @@ class EngineState:
 
     def forget_memory(self, target: str) -> Dict[str, Any]:
         removed = self.memory.forget(target or "all")
-        if self.model is not None:
-            with self.gen_lock:
+        with self.gen_lock:
+            self.ollama_messages.clear()
+            if self.model is not None:
                 self.kv_cache = Qwen3KVCache(self.model.cfg.num_layers)
                 self.session_turns.clear()
                 self.is_first_turn = True
@@ -1163,6 +2087,7 @@ class EngineState:
         with self.gen_lock:
             self.memory.record_turns_summary(self.session_turns)
             self.session_turns.clear()
+            self.ollama_messages.clear()
             self.active_chat_id = None
             self.loaded_chat_context = ""
             if self.model is not None:
@@ -1179,6 +2104,7 @@ class EngineState:
         with self.gen_lock:
             self.active_chat_id = chat["id"]
             self.session_turns.clear()
+            self.ollama_messages.clear()
             msgs = chat.get("messages", [])
             # Build compact continuity context from the last 4 turns for follow-up questions
             pairs = []
@@ -1190,7 +2116,11 @@ class EngineState:
                     a_txt = m.get("text") or ""
                     pairs.append((cur_u, a_txt))
                     self.session_turns.append((cur_u, a_txt))
+                    self.ollama_messages.append({"role": "user", "content": cur_u})
+                    self.ollama_messages.append({"role": "assistant", "content": a_txt})
                     cur_u = None
+            if len(self.ollama_messages) > 24:
+                self.ollama_messages = self.ollama_messages[-24:]
             recap_lines = []
             for uq, ar in pairs[-4:]:
                 u_s = " ".join(uq.split())[:220]
@@ -1321,13 +2251,41 @@ class EngineState:
     def get_models_payload(self) -> Dict[str, Any]:
         DEFAULT_30B_DIR.mkdir(parents=True, exist_ok=True)
         installed = []
+        has_llamacpp = bool(self._llamacpp_exe or _find_llama_server_exe())
         for p in sorted(DEFAULT_30B_DIR.glob("*.gguf")):
+            is_mmproj = _is_mmproj_gguf(p)
+            arch = "clip" if is_mmproj else _peek_gguf_arch(p)
+            is_moe = (not is_mmproj) and (arch in SUPPORTED_GGUF_ARCHS)
+            is_llamacpp = (not is_mmproj) and (not is_moe) and (arch != "unknown") and has_llamacpp
+            mmproj = _find_matching_mmproj(p) if is_llamacpp else None
+            supported = is_moe or is_llamacpp
+            backend_name = "moe" if is_moe else ("llamacpp" if is_llamacpp else "moe")
+            is_active = (
+                (self.backend == "moe" and is_moe and p.resolve() == self.gguf_path.resolve())
+                or (self.backend == "llamacpp" and is_llamacpp and p.resolve() == self.gguf_path.resolve())
+            )
             installed.append({
                 "filename": p.name,
                 "path": str(p),
+                "backend": backend_name,
                 "size_gb": round(p.stat().st_size / (1024 ** 3), 2),
-                "active": (p.resolve() == self.gguf_path.resolve()),
+                "active": is_active,
+                "is_mmproj": is_mmproj,
+                "arch": arch,
+                "vision": (mmproj is not None),
+                "mmproj_name": mmproj.name if mmproj is not None else None,
+                "supported": supported,
             })
+        ollama_models = self._refresh_ollama_models(auto_start=False, max_age_s=15.0)
+        for om in ollama_models:
+            om_copy = dict(om)
+            om_copy["active"] = (self.backend == "ollama" and self.ollama_model == om["filename"])
+            installed.append(om_copy)
+        vision_models = [
+            {"name": m["filename"], "path": m["path"], "backend": m.get("backend", "ollama")}
+            for m in installed
+            if m.get("vision") and m.get("supported")
+        ]
         catalog = []
         for item in MODEL_CATALOG:
             fpath = DEFAULT_30B_DIR / item["filename"]
@@ -1363,9 +2321,11 @@ class EngineState:
         return {
             "version": self.get_models_version(),
             "installed": installed,
+            "vision_models": vision_models,
+            "ollama_available": bool(self._ollama_exe),
             "catalog": catalog,
             "partials": partials,
-            "active_gguf": str(self.gguf_path),
+            "active_gguf": f"{OLLAMA_PREFIX}{self.ollama_model}" if (self.backend == "ollama" and self.ollama_model) else str(self.gguf_path),
             "free_disk_gb": _get_free_disk_gb(DEFAULT_30B_DIR),
             "download": dl,
         }
@@ -1808,6 +2768,14 @@ class EngineState:
                 self.model.close()
             except Exception:
                 pass
+        self._stop_llamacpp_server()
+        if self.backend == "ollama" and self.ollama_model:
+            self._ollama_unload_model(self.ollama_model)
+        if self._ollama_proc is not None and self._ollama_proc.poll() is None:
+            try:
+                self._ollama_proc.terminate()
+            except Exception:
+                pass
 
 
 def make_handler(state: EngineState):
@@ -2188,6 +3156,12 @@ def make_handler(state: EngineState):
                 if not target_path:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Model path is required"})
                     return
+                if not _is_ollama_target(target_path):
+                    target_p = Path(target_path)
+                    ok_target, _, target_err = _validate_switch_target(target_p)
+                    if not ok_target:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": target_err})
+                        return
                 if state.status == "generating" or state.status == "loading":
                     self._send_json(HTTPStatus.CONFLICT, {"error": "Engine is busy."})
                     return
@@ -2338,7 +3312,12 @@ def make_handler(state: EngineState):
             except (TypeError, ValueError):
                 temperature = 0.7
 
-            if state.status == "loading" or state.model is None or state.planner is None:
+            engine_ready = (
+                (state.backend == "ollama" and bool(state.ollama_model))
+                or (state.backend == "llamacpp" and state._llamacpp_proc is not None and state._llamacpp_proc.poll() is None)
+                or (state.model is not None and state.planner is not None)
+            )
+            if state.status == "loading" or not engine_ready:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Model is still loading. Please wait a moment."})
                 return
             if state.status == "error":

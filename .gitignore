@@ -21,6 +21,9 @@ models_gguf/
 *.part.json
 *.part.url
 
+# Downloaded local runtime binaries (e.g. llama.cpp)
+bin/
+
 # Runtime caches, browser profile, chats, prefs, attachments, memory & logs
 .app_profile/
 attachments/

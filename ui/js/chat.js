@@ -168,15 +168,25 @@ function getAttachmentImageSrc(att) {
 export function updateVisionWarnBar() {
   const visionWarnBar = $("visionWarnBar");
   const visionWarnText = $("visionWarnText");
+  const visionWarnSwitchBtn = $("visionWarnSwitchBtn");
   const modelNameBadge = $("modelNameBadge");
   if (!visionWarnBar || !visionWarnText) return;
   const hasImage = pendingAttachments.some((a) => a.kind === "image");
   if (hasImage && !state.supportsVision) {
     const modelName = modelNameBadge ? modelNameBadge.textContent : state.modelName;
-    visionWarnText.textContent = `${modelName} is text-only and cannot see photos. Load a vision model to analyze images.`;
+    const bestVision = (state.visionModels || [])[0] || null;
+    if (bestVision && visionWarnSwitchBtn) {
+      visionWarnText.textContent = `${modelName} is text-only. Switch to ${bestVision.name} to analyze this photo.`;
+      visionWarnSwitchBtn.textContent = `Switch to ${bestVision.name}`;
+      visionWarnSwitchBtn.style.display = "inline-flex";
+    } else {
+      visionWarnText.textContent = `${modelName} is text-only and cannot see photos. Load a vision model to analyze images.`;
+      if (visionWarnSwitchBtn) visionWarnSwitchBtn.style.display = "none";
+    }
     visionWarnBar.classList.add("show");
   } else {
     visionWarnBar.classList.remove("show");
+    if (visionWarnSwitchBtn) visionWarnSwitchBtn.style.display = "none";
   }
 }
 
@@ -729,6 +739,7 @@ export async function sendPrompt(overrideReq = null) {
       kind: a.kind,
       ...(a.attachment_id ? { attachment_id: a.attachment_id } : {}),
       ...(a.url ? { url: a.url } : {}),
+      ...(!a.attachment_id && a.dataUrl ? { dataUrl: a.dataUrl } : {}),
     }));
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -884,6 +895,7 @@ export function initChatBindings() {
   const chatContainer = $("chatContainer");
   const jumpBottomBtn = $("jumpBottomBtn");
   const visionWarnRemoveBtn = $("visionWarnRemoveBtn");
+  const visionWarnSwitchBtn = $("visionWarnSwitchBtn");
   const imageLightbox = $("imageLightbox");
   const lightboxImg = $("lightboxImg");
   const firstRunDownloadBtn = $("firstRunDownloadBtn");
@@ -910,6 +922,38 @@ export function initChatBindings() {
     pendingAttachments = pendingAttachments.filter((a) => a.kind !== "image");
     renderAttachStrip();
   });
+
+  if (visionWarnSwitchBtn) {
+    visionWarnSwitchBtn.addEventListener("click", async () => {
+      const target = (state.visionModels || [])[0];
+      if (!target) return;
+      visionWarnSwitchBtn.disabled = true;
+      const prevTxt = visionWarnSwitchBtn.textContent;
+      visionWarnSwitchBtn.textContent = "Switching…";
+      composerStatus.textContent = `Switching to vision model ${target.name}…`;
+      try {
+        const res = await fetch("/api/models/switch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: target.path }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast(d.error || "Could not switch to vision model.", { type: "error", durationMs: 6500 });
+          composerStatus.textContent = d.error || "Switch failed.";
+        } else {
+          toast(`Vision ready: ${target.name}`);
+          composerStatus.textContent = `Vision ready (${target.name}) — press Send to analyze your photo!`;
+        }
+        await callbacks.fetchStatus();
+      } catch (err) {
+        toast(`Switch failed: ${err}`, { type: "error" });
+      } finally {
+        visionWarnSwitchBtn.disabled = false;
+        visionWarnSwitchBtn.textContent = prevTxt;
+      }
+    });
+  }
 
   // Lightbox for full-size non-SVG photo preview
   document.addEventListener("click", (e) => {

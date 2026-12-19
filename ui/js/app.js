@@ -86,8 +86,18 @@ function updateStatusUI(data) {
   if (data.model_name) {
     state.modelName = data.model_name;
     modelNameBadge.textContent = data.model_name;
+    const promptInput = $("promptInput");
+    if (promptInput) {
+      promptInput.placeholder = data.supports_vision
+        ? `Message ${data.model_name} (supports photos)... (Enter to send, Shift+Enter for new line)`
+        : `Message ${data.model_name}... (Enter to send, Shift+Enter for new line)`;
+    }
   }
-  if (data.device) deviceBadge.textContent = String(data.device).toUpperCase();
+  if (data.supports_vision === true) {
+    deviceBadge.textContent = "VISION";
+  } else if (data.device) {
+    deviceBadge.textContent = String(data.device).toUpperCase();
+  }
   if (typeof data.supports_vision === "boolean") {
     state.supportsVision = data.supports_vision;
     updateVisionWarnBar();
@@ -662,6 +672,7 @@ function bootstrap() {
 
   configureModelsCallbacks({
     fetchStatus,
+    onVisionModelsChange: () => updateVisionWarnBar(),
     onSettingsLoaded: (s) => {
       if (typeof s.sidebar_collapsed === "boolean") {
         $("sidebar").classList.toggle("collapsed", s.sidebar_collapsed);
