@@ -87,13 +87,15 @@ function updateStatusUI(data) {
     state.modelName = data.model_name;
     modelNameBadge.textContent = data.model_name;
     const promptInput = $("promptInput");
-    if (promptInput) {
+    if (promptInput && !state.imageMode) {
       promptInput.placeholder = data.supports_vision
         ? `Message ${data.model_name} (supports photos)... (Enter to send, Shift+Enter for new line)`
         : `Message ${data.model_name}... (Enter to send, Shift+Enter for new line)`;
     }
   }
-  if (data.supports_vision === true) {
+  if (data.backend === "cloud") {
+    deviceBadge.textContent = String(data.device || "CLOUD").toUpperCase();
+  } else if (data.supports_vision === true) {
     deviceBadge.textContent = "VISION";
   } else if (data.device) {
     deviceBadge.textContent = String(data.device).toUpperCase();

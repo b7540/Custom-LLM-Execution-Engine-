@@ -6,6 +6,7 @@ import {
   escapeHtml,
   toast,
   apiFetch,
+  copyTextWithFallback,
   createFocusTrap,
 } from "./core.js";
 
@@ -21,6 +22,7 @@ let isDlCurrentlyActive = false;
 let pendingInlineDeleteId = null;
 let hfSearchAbort = null;
 let lastModelsData = null;
+let tunnelPollTimer = null;
 
 let callbacks = {
   fetchStatus: () => {},
@@ -58,12 +60,17 @@ export function openSettingsModal(triggerEl = null, initialTab = null) {
   getFocusTrap().activate(triggerEl);
   loadSettings();
   loadModels({ forceRender: true });
+  loadApiHub();
 }
 
 export function closeSettingsModal() {
   const modal = $("settingsModal");
   if (!modal || !modal.classList.contains("open")) return;
   modal.classList.remove("open");
+  if (tunnelPollTimer) {
+    clearTimeout(tunnelPollTimer);
+    tunnelPollTimer = null;
+  }
   getFocusTrap().deactivate();
 }
 
@@ -275,7 +282,8 @@ function renderModelsUI(data) {
       dlNote.style.display = "none";
     } else {
       dlTitle.textContent = `Downloading ${dl.filename || ""}`;
-      dlMeta.textContent = `${dl.pct || 0}% • ${sizeTxt} • ${dl.speed_mbs || 0} MB/s • ETA ${dl.eta_min || 0} min`;
+      const archTag = dl.verified_arch ? `Verified ${dl.verified_arch} • ` : "";
+      dlMeta.textContent = `${archTag}${dl.pct || 0}% • ${sizeTxt} • ${dl.speed_mbs || 0} MB/s • ETA ${dl.eta_min || 0} min`;
       dlNote.style.display = "none";
       dlDeleteConfirm.style.display = "none";
     }
@@ -289,65 +297,106 @@ function renderModelsUI(data) {
     miniDlPill.classList.add("show");
     miniDlPill.classList.toggle("paused", isDlPaused);
     miniDlPill.classList.toggle("ready", rawStatus === "ready");
-    if (rawStatus === "pausing") miniDlText.textContent = "Pausing…";
-    else if (rawStatus === "verifying") miniDlText.textContent = "Verifying…";
-    else if (rawStatus === "deleting") miniDlText.textContent = "Removing…";
-    else if (rawStatus === "queued" || rawStatus === "starting") miniDlText.textContent = "Queued…";
+    const qCount = (data.download_queue || []).length;
+    const qSuffix = qCount > 0 ? ` (+${qCount})` : "";
+    if (rawStatus === "pausing") miniDlText.textContent = `Pausing…${qSuffix}`;
+    else if (rawStatus === "verifying") miniDlText.textContent = `Verifying…${qSuffix}`;
+    else if (rawStatus === "deleting") miniDlText.textContent = `Removing…${qSuffix}`;
+    else if (rawStatus === "queued" || rawStatus === "starting") miniDlText.textContent = `Queued…${qSuffix}`;
     else if (rawStatus === "ready") miniDlText.textContent = "Ready to load";
-    else if (isDlPaused) miniDlText.textContent = `Paused ${hasTotal ? `${dl.pct || 0}%` : `${dlGb} GB`}`;
-    else miniDlText.textContent = `DL ${dl.pct || 0}%`;
+    else if (isDlPaused) miniDlText.textContent = `Paused ${hasTotal ? `${dl.pct || 0}%` : `${dlGb} GB`}${qSuffix}`;
+    else miniDlText.textContent = `DL ${dl.pct || 0}%${qSuffix}`;
   } else {
     miniDlPill.classList.remove("show", "paused", "ready");
     dlDeleteConfirm.style.display = "none";
     dlNote.style.display = "none";
   }
 
+  // Persistent Download Queue UI
+  const qItems = data.download_queue || [];
+  const qIndexByName = new Map();
+  qItems.forEach((q, idx) => qIndexByName.set(q.filename, idx + 1));
+  const dlQueueCard = $("dlQueueCard");
+  const dlQueueTitle = $("dlQueueTitle");
+  const dlQueueList = $("dlQueueList");
+  if (dlQueueCard && dlQueueTitle && dlQueueList) {
+    if (qItems.length > 0) {
+      dlQueueCard.style.display = "flex";
+      dlQueueTitle.textContent = `Download Queue (${qItems.length})`;
+      dlQueueList.innerHTML = qItems.map((q, idx) => `
+        <div class="queue-item-row">
+          <div style="min-width:0;">
+            <span class="fit-badge fit-stream">#${idx + 1}</span>
+            <strong style="margin-left:6px;">${escapeHtml(q.filename)}</strong>
+            ${q.verified_arch ? `<span class="model-meta" style="margin-left:6px;">Verified ${escapeHtml(q.verified_arch)}</span>` : ""}
+          </div>
+          <button class="dl-icon-btn danger" type="button" data-remove-queue="${escapeHtml(q.queue_id || q.filename)}">Remove</button>
+        </div>
+      `).join("");
+    } else {
+      dlQueueCard.style.display = "none";
+      dlQueueList.innerHTML = "";
+    }
+  }
+
   const instEl = $("installedModelsList");
   const installedHtml = (data.installed || []).map((m) => {
     const confirmId = `model:${m.path}`;
     const showConfirm = pendingInlineDeleteId === confirmId;
+    const isCloud = m.backend === "cloud";
     const isOllama = m.backend === "ollama";
     const isLlamaCpp = m.backend === "llamacpp";
     const isVision = Boolean(m.vision);
+    const isSplit = Boolean(m.is_split);
     const isMmproj = Boolean(m.is_mmproj || /mmproj/i.test(m.filename || "") || m.arch === "clip");
     const isUnsupported = !isMmproj && m.supported === false;
     const badgeHtml = isMmproj
       ? ` <span class="fit-badge fit-stream">Vision projector</span>`
-      : isVision
-        ? ` <span class="fit-badge fit-smooth">Vision</span>`
-        : isUnsupported
-          ? ` <span class="fit-badge fit-heavy">Unsupported: ${escapeHtml(m.arch || "unknown")}</span>`
-          : "";
-    const runtimeBadge = isOllama
-      ? ` <span class="fit-badge fit-stream">Ollama</span>`
-      : isLlamaCpp
-        ? ` <span class="fit-badge fit-stream">llama.cpp</span>`
-        : "";
-    const metaExtra = isMmproj
-      ? " · Helper file (paired automatically with matching vision model)"
-      : isLlamaCpp && isVision
-        ? ` · Vision + Chat via llama.cpp (paired: ${escapeHtml(m.mmproj_name || "mmproj")})`
+      : isSplit
+        ? ` <span class="fit-badge fit-heavy">Split shard (${escapeHtml(`${m.split_part || "?"}/${m.split_total || "?"}`)})</span>`
+        : isVision
+          ? ` <span class="fit-badge fit-smooth">Vision</span>`
+          : isUnsupported
+            ? ` <span class="fit-badge fit-heavy">Unsupported: ${escapeHtml(m.arch || "unknown")}</span>`
+            : "";
+    const cloudLabel = m.provider === "gemini" ? "Gemini API" : m.provider === "claude" ? "Claude API" : "OpenAI API";
+    const runtimeBadge = isCloud
+      ? ` <span class="fit-badge fit-stream">${escapeHtml(cloudLabel)}</span>`
+      : isOllama
+        ? ` <span class="fit-badge fit-stream">Ollama</span>`
         : isLlamaCpp
-          ? ` · Text chat via llama.cpp (${escapeHtml(m.arch || "gguf")})`
-          : isOllama && isVision
-            ? " · Local Vision + Chat (supports photos directly)"
-            : isOllama
-              ? " · Local Ollama model"
-              : isUnsupported
-                ? " · Unsupported architecture"
-                : "";
+          ? ` <span class="fit-badge fit-stream">llama.cpp</span>`
+          : "";
+    const sizeLabel = isCloud ? "Cloud API" : `${m.size_gb} GB`;
+    const metaExtra = isCloud
+      ? ` · ${escapeHtml(m.desc || "Connected cloud model")}`
+      : isMmproj
+        ? " · Helper file (paired automatically with matching vision model)"
+        : isSplit
+          ? ` · ${escapeHtml(m.unsupported_reason || "Multi-part split GGUF shard — cannot load alone (safe to Delete)")}`
+          : isLlamaCpp && isVision
+            ? ` · Vision + Chat via llama.cpp (paired: ${escapeHtml(m.mmproj_name || "mmproj")})`
+            : isLlamaCpp
+              ? ` · Text chat via llama.cpp (${escapeHtml(m.arch || "gguf")})`
+              : isOllama && isVision
+                ? " · Local Vision + Chat (supports photos directly)"
+                : isOllama
+                  ? " · Local Ollama model"
+                  : isUnsupported
+                    ? ` · ${escapeHtml(m.unsupported_reason || "Unsupported architecture")}`
+                    : "";
     return `
       <div class="model-item" style="flex-direction:column; align-items:stretch; gap:6px;">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
           <div style="min-width:0;">
             <div class="setting-label">${escapeHtml(m.filename)}${badgeHtml}${runtimeBadge}</div>
-            <div class="model-meta">${m.size_gb} GB${metaExtra}</div>
+            <div class="model-meta">${escapeHtml(sizeLabel)}${metaExtra}</div>
           </div>
           <div style="display:flex; gap:6px; flex-shrink:0;">
             ${m.active
               ? `<span class="status-pill ready"><span class="status-dot"></span>Active</span>`
               : `${(isMmproj || isUnsupported) ? "" : `<button class="btn-mini" type="button" data-switch-model="${escapeHtml(m.path)}">Load</button>`}
-                 ${isOllama ? "" : `<button class="dl-icon-btn danger" type="button" data-ask-del-model="${escapeHtml(m.path)}" title="Delete model file">Delete</button>`}`}
+                 ${(isOllama || isCloud) ? "" : `<button class="dl-icon-btn danger" type="button" data-ask-del-model="${escapeHtml(m.path)}" title="Delete model file">Delete</button>`}`}
           </div>
         </div>
         ${showConfirm ? `
@@ -401,11 +450,14 @@ function renderModelsUI(data) {
   const catEl = $("catalogModelsList");
   catEl.innerHTML = (data.catalog || []).map((c) => {
     const isThisDl = isDlActive && dl.filename === c.filename;
+    const qPos = qIndexByName.get(c.filename);
     const actionHtml = c.installed
       ? `<span class="status-pill ready"><span class="status-dot"></span>Installed</span>`
       : isThisDl
         ? `<button class="dl-icon-btn" type="button" disabled>${rawStatus === "verifying" ? "Verifying…" : rawStatus === "pausing" ? "Pausing…" : `Downloading ${dl.pct || 0}%`}</button>`
-        : `<button class="btn-primary" type="button" data-install-quant="${escapeHtml(c.id)}" ${isDlActive ? "disabled" : ""}>${c.partial_gb > 0 ? `Resume (${c.partial_gb} GB)` : "Install"}</button>`;
+        : qPos
+          ? `<button class="dl-icon-btn" type="button" disabled>Queued (#${qPos})</button>`
+          : `<button class="btn-primary" type="button" data-install-quant="${escapeHtml(c.id)}">${c.partial_gb > 0 ? `Resume (${c.partial_gb} GB)` : (isDlActive ? "+ Queue" : "Install")}</button>`;
     return `
       <div class="model-item">
         <div style="min-width:0;">
@@ -416,6 +468,87 @@ function renderModelsUI(data) {
       </div>
     `;
   }).join("");
+
+  const imgEl = $("imageModelsList");
+  if (imgEl) {
+    const imgInstalled = data.image_installed || [];
+    const imgCatalog = data.image_catalog || [];
+    const instRows = imgInstalled.map((im) => {
+      const confirmId = `model:${im.path}`;
+      const showConfirm = pendingInlineDeleteId === confirmId;
+      const role = im.role || "image";
+      const missingComps = im.missing_companions || [];
+      const roleBadge = role === "helper"
+        ? `<span class="fit-badge fit-stream">Companion</span>`
+        : role === "video"
+          ? `<span class="fit-badge fit-smooth">Video Gen</span>`
+          : `<span class="fit-badge fit-smooth">Image Gen</span>`;
+      const metaTxt = role === "helper"
+        ? `${im.size_gb} GB · Shared encoder / VAE companion file`
+        : missingComps.length > 0
+          ? `${im.size_gb} GB · Needs companion(s): ${escapeHtml(missingComps.join(", "))}`
+          : role === "video"
+            ? `${im.size_gb} GB · Ready for + &rarr; Create Video (or /video prompt)`
+            : `${im.size_gb} GB · Ready for + &rarr; Create Image (or /image prompt)`;
+      const canUse = role === "image" && missingComps.length === 0;
+      return `
+        <div class="model-item" style="flex-direction:column; align-items:stretch; gap:6px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+            <div style="min-width:0;">
+              <div class="setting-label">${escapeHtml(im.filename)} ${roleBadge}</div>
+              <div class="model-meta">${metaTxt}</div>
+            </div>
+            <div style="display:flex; gap:6px; flex-shrink:0;">
+              ${im.active
+                ? `<span class="status-pill ready"><span class="status-dot"></span>Active</span>`
+                : canUse
+                  ? `<button class="btn-mini" type="button" data-select-img-model="${escapeHtml(im.path)}">Use</button>`
+                  : ""}
+              <button class="dl-icon-btn danger" type="button" data-ask-del-img-model="${escapeHtml(im.path)}">Delete</button>
+            </div>
+          </div>
+          ${showConfirm ? `
+            <div class="inline-confirm">
+              <span>Delete ${escapeHtml(im.filename)} and free ${im.size_gb} GB?</span>
+              <div style="display:flex; gap:6px; flex-shrink:0;">
+                <button class="dl-icon-btn" type="button" data-cancel-img-del="1">Cancel</button>
+                <button class="dl-icon-btn danger" type="button" data-confirm-del-img-model="${escapeHtml(im.path)}">Confirm Delete</button>
+              </div>
+            </div>` : ""}
+        </div>
+      `;
+    }).join("");
+    const catRows = imgCatalog.filter((c) => !c.installed).map((c) => {
+      const isThisDl = isDlActive && dl.filename === c.filename;
+      const qPos = qIndexByName.get(c.filename);
+      const missingComps = c.missing_companions || [];
+      const kindBadge = c.kind === "video"
+        ? ` <span class="fit-badge fit-stream">Video</span>`
+        : String(c.id || "").startsWith("FLUX")
+          ? ` <span class="fit-badge fit-smooth">Next-Gen FLUX</span>`
+          : "";
+      const btnLabel = c.partial_gb > 0
+        ? `Resume (${c.partial_gb} GB)`
+        : (c.main_installed && missingComps.length > 0)
+          ? `Install Companions (${missingComps.length})`
+          : (isDlActive ? "+ Queue" : "Install");
+      const actionHtml = isThisDl
+        ? `<button class="dl-icon-btn" type="button" disabled>Downloading ${dl.pct || 0}%</button>`
+        : qPos
+          ? `<button class="dl-icon-btn" type="button" disabled>Queued (#${qPos})</button>`
+          : `<button class="btn-primary" type="button" data-install-img-preset="${escapeHtml(c.id)}">${btnLabel}</button>`;
+      return `
+        <div class="model-item">
+          <div style="min-width:0;">
+            <div class="setting-label">${escapeHtml(c.name)}${kindBadge} &bull; ${escapeHtml(c.size_hint)}</div>
+            <div class="model-meta">${escapeHtml(c.desc)}</div>
+          </div>
+          ${actionHtml}
+        </div>
+      `;
+    }).join("");
+    imgEl.innerHTML = (instRows + catRows) || `<div class="mem-empty">No image models available.</div>`;
+  }
 }
 
 export async function loadModels(opts = {}) {
@@ -439,7 +572,7 @@ async function startModelInstall(payload, btn = null) {
   const prevText = btn ? btn.textContent : "";
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "Starting…";
+    btn.textContent = "Verifying…";
   }
   try {
     const res = await fetch("/api/models/install", {
@@ -449,8 +582,11 @@ async function startModelInstall(payload, btn = null) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
-      toast(data.message || data.error || "Could not start download.", { type: "error", durationMs: 6500 });
+      toast(data.message || data.error || "Model verification failed.", { type: "error", durationMs: 7500 });
       return false;
+    }
+    if (data.message) {
+      toast(data.message, { durationMs: 5000 });
     }
     await loadModels({ forceRender: true });
     return true;
@@ -475,14 +611,144 @@ async function populateQuickModels() {
       quickModelList.innerHTML = `<div class="mem-empty" style="padding:6px 8px;">No chat models installed yet.</div>`;
       return;
     }
-    quickModelList.innerHTML = inst.map((m) => `
-      <button class="model-switcher-item" type="button" data-quick-switch="${escapeHtml(m.path)}">
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(m.filename)}${m.vision ? ` <span class="fit-badge fit-smooth" style="font-size:10px; padding:1px 5px; margin-left:4px;">Vision</span>` : ""}</span>
-        <span class="model-meta">${m.active ? "Active" : `${m.size_gb} GB`}</span>
-      </button>
-    `).join("");
+    quickModelList.innerHTML = inst.map((m) => {
+      const rightMeta = m.active ? "Active" : (m.backend === "cloud" ? "Cloud" : `${m.size_gb} GB`);
+      return `
+        <button class="model-switcher-item" type="button" data-quick-switch="${escapeHtml(m.path)}">
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(m.filename)}${m.vision ? ` <span class="fit-badge fit-smooth" style="font-size:10px; padding:1px 5px; margin-left:4px;">Vision</span>` : ""}</span>
+          <span class="model-meta">${escapeHtml(rightMeta)}</span>
+        </button>
+      `;
+    }).join("");
   } catch {
     // Ignore quick-model load errors
+  }
+}
+
+function renderApiHubUI(data) {
+  if (!data) return;
+  const prov = data.providers || {};
+  const exp = data.export || {};
+  const tun = exp.tunnel || {};
+
+  const setProvStatus = (badgeId, inputId, customId, info) => {
+    const badge = $(badgeId);
+    const inp = $(inputId);
+    const cust = $(customId);
+    if (badge) {
+      badge.textContent = info?.configured ? `Key saved (${info.masked})` : "Not configured";
+      badge.className = `fit-badge ${info?.configured ? "fit-smooth" : "fit-stream"}`;
+    }
+    if (inp && document.activeElement !== inp) {
+      inp.value = info?.configured ? (info.masked || "") : "";
+    }
+    if (cust && document.activeElement !== cust) {
+      cust.value = info?.custom_model || "";
+    }
+  };
+
+  setProvStatus("geminiStatusBadge", "geminiApiKeyInput", "geminiCustomModelInput", prov.gemini);
+  setProvStatus("claudeStatusBadge", "claudeApiKeyInput", "claudeCustomModelInput", prov.claude);
+  setProvStatus("openaiStatusBadge", "openaiApiKeyInput", "openaiCustomModelInput", prov.openai);
+  const oaiBase = $("openaiBaseUrlInput");
+  if (oaiBase && document.activeElement !== oaiBase) {
+    oaiBase.value = prov.openai?.base_url || "https://api.openai.com/v1";
+  }
+
+  const expToggle = $("optExportEnabled");
+  const lanToggle = $("optExportLanEnabled");
+  if (expToggle) expToggle.checked = Boolean(exp.enabled);
+  if (lanToggle) lanToggle.checked = Boolean(exp.lan_enabled);
+
+  const keyBox = $("exportApiKeyDisplay");
+  if (keyBox) keyBox.value = exp.api_key || "";
+  const locBox = $("exportLocalUrlDisplay");
+  if (locBox) locBox.value = exp.local_v1_url || "http://127.0.0.1:7860/v1";
+  const lanBox = $("exportLanUrlDisplay");
+  if (lanBox) lanBox.value = exp.lan_v1_url || "http://127.0.0.1:7860/v1";
+
+  const tunText = $("tunnelStatusText");
+  const startBtn = $("startTunnelBtn");
+  const stopBtn = $("stopTunnelBtn");
+  const pubRow = $("exportPublicUrlRow");
+  const pubBox = $("exportPublicUrlDisplay");
+
+  if (tunnelPollTimer) {
+    clearTimeout(tunnelPollTimer);
+    tunnelPollTimer = null;
+  }
+
+  if (tun.status === "online" && tun.public_v1_url) {
+    if (tunText) tunText.textContent = "LIVE ON INTERNET • Anyone with your API key can use this URL while your PC stays online";
+    if (startBtn) startBtn.style.display = "none";
+    if (stopBtn) stopBtn.style.display = "inline-flex";
+    if (pubRow) pubRow.style.display = "flex";
+    if (pubBox) pubBox.value = tun.public_v1_url;
+  } else if (tun.status === "downloading_binary" || tun.status === "starting") {
+    const pct = tun.download_pct ? ` (${tun.download_pct}%)` : "";
+    if (tunText) {
+      tunText.textContent = tun.status === "downloading_binary"
+        ? `Downloading official Cloudflare tunnel helper${pct}…`
+        : "Negotiating public HTTPS tunnel with Cloudflare…";
+    }
+    if (startBtn) {
+      startBtn.style.display = "inline-flex";
+      startBtn.disabled = true;
+      startBtn.textContent = "Starting…";
+    }
+    if (stopBtn) stopBtn.style.display = "inline-flex";
+    if (pubRow) pubRow.style.display = "none";
+    tunnelPollTimer = setTimeout(loadApiHub, 1400);
+  } else {
+    if (tunText) {
+      tunText.textContent = tun.status === "error" && tun.error
+        ? `Tunnel error: ${tun.error}`
+        : "Offline • Zero-account Cloudflare Quick Tunnel (works from anywhere while this PC is online)";
+    }
+    if (startBtn) {
+      startBtn.style.display = "inline-flex";
+      startBtn.disabled = false;
+      startBtn.textContent = "Start Public URL";
+    }
+    if (stopBtn) stopBtn.style.display = "none";
+    if (pubRow) pubRow.style.display = "none";
+  }
+
+  const bestUrl = tun.public_v1_url || (exp.lan_enabled ? exp.lan_v1_url : exp.local_v1_url) || "http://127.0.0.1:7860/v1";
+  const keyVal = exp.api_key || "sk-moe-...";
+  const snippetEl = $("exportCodeSnippet");
+  if (snippetEl) {
+    snippetEl.textContent = [
+      `# Option A — Python (pip install openai) on ANY computer:`,
+      `from openai import OpenAI`,
+      `client = OpenAI(base_url="${bestUrl}", api_key="${keyVal}")`,
+      `resp = client.chat.completions.create(`,
+      `    model="local-moe",`,
+      `    messages=[{"role": "user", "content": "Hello from another computer!"}],`,
+      `    stream=False,`,
+      `)`,
+      `print(resp.choices[0].message.content)`,
+      ``,
+      `# Option B — Connect another computer's Local MoE Studio:`,
+      `# Open Settings -> API & Remote Hub -> ChatGPT / OpenAI section:`,
+      `#   Base URL: ${bestUrl}`,
+      `#   API Key:  ${keyVal}`,
+      `#   Click "Test & Fetch" -> Save -> Select "local-moe" in Model Switcher!`,
+      ``,
+      `# Option C — curl:`,
+      `curl "${bestUrl}/chat/completions" -H "Content-Type: application/json" -H "Authorization: Bearer ${keyVal}" -d "{\\"model\\":\\"local-moe\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Hi!\\"}]}"`,
+    ].join("\n");
+  }
+}
+
+export async function loadApiHub() {
+  try {
+    const res = await fetch("/api/api_hub", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderApiHubUI(data);
+  } catch {
+    // Ignore transient fetch failure
   }
 }
 
@@ -694,6 +960,90 @@ export function initModelsBindings() {
     }
   });
 
+  const dlQueueListEl = $("dlQueueList");
+  if (dlQueueListEl) {
+    dlQueueListEl.addEventListener("click", async (e) => {
+      const rmBtn = e.target.closest("[data-remove-queue]");
+      if (!rmBtn) return;
+      const qid = rmBtn.getAttribute("data-remove-queue");
+      rmBtn.disabled = true;
+      const res = await fetch("/api/models/queue_remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ queue_id: qid }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.message) toast(d.message);
+      loadModels({ forceRender: true });
+    });
+  }
+
+  const dlQueueClearBtn = $("dlQueueClearBtn");
+  if (dlQueueClearBtn) {
+    dlQueueClearBtn.addEventListener("click", async () => {
+      await fetch("/api/models/queue_clear", { method: "POST" });
+      toast("Download queue cleared.");
+      loadModels({ forceRender: true });
+    });
+  }
+
+  const imageModelsListEl = $("imageModelsList");
+  if (imageModelsListEl) {
+    imageModelsListEl.addEventListener("click", async (e) => {
+      if (e.target.closest("[data-cancel-img-del]")) {
+        pendingInlineDeleteId = null;
+        if (lastModelsData) renderModelsUI(lastModelsData);
+        return;
+      }
+      const askDel = e.target.closest("[data-ask-del-img-model]");
+      if (askDel) {
+        pendingInlineDeleteId = `model:${askDel.getAttribute("data-ask-del-img-model")}`;
+        if (lastModelsData) renderModelsUI(lastModelsData);
+        return;
+      }
+      const confirmDel = e.target.closest("[data-confirm-del-img-model]");
+      if (confirmDel) {
+        const mpath = confirmDel.getAttribute("data-confirm-del-img-model");
+        confirmDel.disabled = true;
+        confirmDel.textContent = "Deleting…";
+        const res = await fetch("/api/models/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: mpath }),
+        });
+        const d = await res.json().catch(() => ({}));
+        pendingInlineDeleteId = null;
+        toast(d.message || (res.ok ? "Image model deleted." : "Could not delete image model."), { type: res.ok ? "info" : "error" });
+        loadModels({ forceRender: true });
+        return;
+      }
+      const selBtn = e.target.closest("[data-select-img-model]");
+      if (selBtn) {
+        const mpath = selBtn.getAttribute("data-select-img-model");
+        selBtn.disabled = true;
+        const res = await fetch("/api/models/select_image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: mpath }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (res.ok) toast(`Active image generator: ${d.active_image_model}`);
+        else toast(d.error || "Could not select image model.", { type: "error" });
+        loadModels({ forceRender: true });
+        return;
+      }
+      const instBtn = e.target.closest("[data-install-img-preset]");
+      if (instBtn) {
+        const image_preset = instBtn.getAttribute("data-install-img-preset");
+        const ok = await startModelInstall({ image_preset }, instBtn);
+        if (ok) {
+          const card = $("dlBarWrap");
+          if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    });
+  }
+
   $("installCustomBtn").addEventListener("click", async () => {
     const url = $("customModelUrl").value.trim();
     if (!url) return;
@@ -740,6 +1090,157 @@ export function initModelsBindings() {
     closeModelSwitcherMenu();
     openModelsTab({ runSearch: true, triggerEl: modelBadgeBtn });
   });
+  const quickOpenApiHubBtn = $("quickOpenApiHubBtn");
+  if (quickOpenApiHubBtn) {
+    quickOpenApiHubBtn.addEventListener("click", () => {
+      closeModelSwitcherMenu();
+      openSettingsModal(modelBadgeBtn, "apihub");
+    });
+  }
+
+  // API & Remote Hub bindings
+  const saveCloudHub = async (extra = {}, showToast = true) => {
+    const payload = {
+      gemini_api_key: $("geminiApiKeyInput").value.trim(),
+      gemini_custom_model: $("geminiCustomModelInput").value.trim(),
+      anthropic_api_key: $("claudeApiKeyInput").value.trim(),
+      claude_custom_model: $("claudeCustomModelInput").value.trim(),
+      openai_api_key: $("openaiApiKeyInput").value.trim(),
+      openai_base_url: $("openaiBaseUrlInput").value.trim(),
+      openai_custom_model: $("openaiCustomModelInput").value.trim(),
+      export_enabled: $("optExportEnabled").checked,
+      export_lan_enabled: $("optExportLanEnabled").checked,
+      ...extra,
+    };
+    const res = await fetch("/api/api_hub/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      renderApiHubUI(data);
+      await loadModels({ forceRender: true });
+      if (showToast) toast("API & Remote Hub settings saved!");
+    } else {
+      toast(data.error || "Failed to save API settings.", { type: "error" });
+    }
+  };
+
+  $("saveCloudKeysBtn").addEventListener("click", () => saveCloudHub({}, true));
+  $("optExportEnabled").addEventListener("change", () => {
+    saveCloudHub({}, false);
+    toast($("optExportEnabled").checked ? "OpenAI-compatible /v1 API Export enabled!" : "API Export disabled.");
+  });
+  $("optExportLanEnabled").addEventListener("change", () => {
+    if ($("optExportLanEnabled").checked && !$("optExportEnabled").checked) {
+      $("optExportEnabled").checked = true;
+    }
+    saveCloudHub({}, false);
+    toast($("optExportLanEnabled").checked ? "Wi-Fi / LAN access enabled!" : "Wi-Fi / LAN access disabled.");
+  });
+
+  const bindClearProvider = (btnId, inputId, fieldKey, label) => {
+    $(btnId).addEventListener("click", async () => {
+      $(inputId).value = "";
+      await saveCloudHub({ [fieldKey]: "" }, false);
+      toast(`${label} key cleared.`);
+    });
+  };
+  bindClearProvider("clearGeminiKeyBtn", "geminiApiKeyInput", "gemini_api_key", "Gemini");
+  bindClearProvider("clearClaudeKeyBtn", "claudeApiKeyInput", "anthropic_api_key", "Claude");
+  bindClearProvider("clearOpenaiKeyBtn", "openaiApiKeyInput", "openai_api_key", "OpenAI");
+
+  const bindTestProvider = (btnId, provider, inputId, customId, baseUrlId = null) => {
+    $(btnId).addEventListener("click", async () => {
+      const btn = $(btnId);
+      const prev = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Testing…";
+      try {
+        const body = {
+          provider,
+          api_key: $(inputId).value.trim(),
+          model_id: $(customId).value.trim(),
+          ...(baseUrlId ? { base_url: $(baseUrlId).value.trim() } : {}),
+        };
+        const res = await fetch("/api/api_hub/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          toast(data.message || "Connected!");
+          await saveCloudHub({}, false);
+        } else {
+          toast(data.message || data.error || "Connection test failed.", { type: "error", durationMs: 6500 });
+        }
+      } catch (err) {
+        toast(`Test error: ${err}`, { type: "error" });
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    });
+  };
+  bindTestProvider("testGeminiBtn", "gemini", "geminiApiKeyInput", "geminiCustomModelInput");
+  bindTestProvider("testClaudeBtn", "claude", "claudeApiKeyInput", "claudeCustomModelInput");
+  bindTestProvider("testOpenaiBtn", "openai", "openaiApiKeyInput", "openaiCustomModelInput", "openaiBaseUrlInput");
+
+  const bindCopyInput = (btnId, sourceId, getTextFn = null) => {
+    $(btnId).addEventListener("click", async () => {
+      const btn = $(btnId);
+      const prev = btn.textContent;
+      const val = getTextFn ? getTextFn() : ($(sourceId)?.value || $(sourceId)?.textContent || "");
+      const ok = await copyTextWithFallback(val);
+      btn.textContent = ok ? "Copied!" : "Failed";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    });
+  };
+  bindCopyInput("copyExportKeyBtn", "exportApiKeyDisplay");
+  bindCopyInput("copyLocalUrlBtn", "exportLocalUrlDisplay");
+  bindCopyInput("copyLanUrlBtn", "exportLanUrlDisplay");
+  bindCopyInput("copyPublicUrlBtn", "exportPublicUrlDisplay");
+  bindCopyInput("copyExportSnippetBtn", "exportCodeSnippet", () => $("exportCodeSnippet")?.textContent || "");
+
+  $("regenExportKeyBtn").addEventListener("click", async () => {
+    const res = await fetch("/api/api_hub/regen_key", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      renderApiHubUI(data);
+      toast("Generated new sk-moe-... Bearer API key!");
+    }
+  });
+
+  $("startTunnelBtn").addEventListener("click", async () => {
+    const btn = $("startTunnelBtn");
+    btn.disabled = true;
+    btn.textContent = "Starting…";
+    const res = await fetch("/api/api_hub/tunnel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "start" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    renderApiHubUI(data);
+    if (res.ok) {
+      toast("Starting Cloudflare public HTTPS tunnel…");
+    } else {
+      toast(data.message || "Failed to start tunnel.", { type: "error" });
+    }
+  });
+
+  $("stopTunnelBtn").addEventListener("click", async () => {
+    const res = await fetch("/api/api_hub/tunnel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "stop" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    renderApiHubUI(data);
+    toast("Public tunnel stopped.");
+  });
 
   $("hfSearchBtn").addEventListener("click", searchHFModels);
   $("laptopTierSelect").addEventListener("change", searchHFModels);
@@ -772,12 +1273,32 @@ export function initModelsBindings() {
       }
       slot.innerHTML = data.files.map((f) => {
         const fit = friendlyFitLabel(f.fit);
+        const isSupported = f.supported !== false;
+        const isSplit = Boolean(f.is_split);
+        const isMmproj = Boolean(f.is_mmproj);
+        const extraBadge = isSplit
+          ? `<span class="fit-badge fit-heavy" title="${escapeHtml(f.unsupported_reason || "")}">Split shard (${escapeHtml(`${f.split_part || "?"}/${f.split_total || "?"}`)})</span>`
+          : !isSupported
+            ? `<span class="fit-badge fit-heavy" title="${escapeHtml(f.unsupported_reason || "")}">Unsupported</span>`
+            : isMmproj
+              ? `<span class="fit-badge fit-stream">Vision projector</span>`
+              : `<span class="fit-badge ${fit.cls}">${escapeHtml(fit.label)}</span>`;
+        const qList = (lastModelsData && lastModelsData.download_queue) || [];
+        const qPos = qList.findIndex((q) => q.filename === f.filename) + 1;
+        const btnLabel = qPos > 0
+          ? `Queued (#${qPos})`
+          : isDlCurrentlyActive
+            ? "+ Queue"
+            : (isMmproj ? "Install Projector" : "Verify &amp; Install");
+        const actionBtn = isSupported
+          ? `<button class="${qPos > 0 ? "dl-icon-btn" : "btn-primary"}" style="padding:4px 10px; font-size:11px;" type="button" ${qPos > 0 ? "disabled" : ""} data-hf-install-url="${escapeHtml(f.url)}" data-hf-install-name="${escapeHtml(f.filename)}">${btnLabel}</button>`
+          : `<button class="btn-mini" style="padding:4px 10px; font-size:11px; opacity:0.55; cursor:not-allowed;" type="button" disabled title="${escapeHtml(f.unsupported_reason || "Unsupported GGUF file")}">Unsupported</button>`;
         return `
           <div class="hf-file-row">
-            <span class="hf-file-name">${escapeHtml(f.filename)} (${f.size_gb} GB)</span>
+            <span class="hf-file-name" title="${escapeHtml(f.unsupported_reason || f.filename)}">${escapeHtml(f.filename)} (${f.size_gb} GB)</span>
             <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-              <span class="fit-badge ${fit.cls}">${escapeHtml(fit.label)}</span>
-              <button class="btn-primary" style="padding:4px 10px; font-size:11px;" type="button" data-hf-install-url="${escapeHtml(f.url)}" data-hf-install-name="${escapeHtml(f.filename)}">Install</button>
+              ${extraBadge}
+              ${actionBtn}
             </div>
           </div>
         `;

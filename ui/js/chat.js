@@ -625,6 +625,53 @@ export async function loadChatById(id) {
   callbacks.fetchStatus();
 }
 
+function refreshMediaModeUI() {
+  const bar = $("imageModeBar");
+  const label = $("mediaModeLabel");
+  const promptInput = $("promptInput");
+  const sendBtn = $("sendBtn");
+  const activeMedia = state.imageMode || state.videoMode;
+  if (bar) {
+    bar.classList.toggle("show", activeMedia);
+    bar.classList.toggle("video-mode", state.videoMode);
+  }
+  if (label) {
+    if (state.videoMode) {
+      label.innerHTML = "<strong>Create Video mode</strong> &bull; Offline Wan 2.1 WebM Clip (~2s)";
+    } else {
+      label.innerHTML = "<strong>Create Image mode</strong> &bull; Offline Image Generator (DreamShaper / FLUX)";
+    }
+  }
+  if (promptInput) {
+    if (state.videoMode) {
+      promptInput.placeholder = "Describe the video clip to create (e.g. 'a cinematic dragon flying through misty clouds')... (Enter to generate)";
+      if (sendBtn && !state.isGenerating) sendBtn.disabled = false;
+      promptInput.focus();
+    } else if (state.imageMode) {
+      promptInput.placeholder = "Describe the image to create (e.g. 'a cyberpunk neon street in rain')... (Enter to generate)";
+      if (sendBtn && !state.isGenerating) sendBtn.disabled = false;
+      promptInput.focus();
+    } else {
+      promptInput.placeholder = state.supportsVision
+        ? `Message ${state.modelName} (supports photos)... (Enter to send, Shift+Enter for new line)`
+        : `Message ${state.modelName}... (Enter to send, Shift+Enter for new line)`;
+      if (sendBtn && !state.isGenerating) sendBtn.disabled = state.engineStatus !== "ready";
+    }
+  }
+}
+
+export function setImageMode(enabled) {
+  state.imageMode = Boolean(enabled);
+  if (state.imageMode) state.videoMode = false;
+  refreshMediaModeUI();
+}
+
+export function setVideoMode(enabled) {
+  state.videoMode = Boolean(enabled);
+  if (state.videoMode) state.imageMode = false;
+  refreshMediaModeUI();
+}
+
 export async function sendPrompt(overrideReq = null) {
   const promptInput = $("promptInput");
   const statusPill = $("statusPill");
@@ -641,7 +688,12 @@ export async function sendPrompt(overrideReq = null) {
   }
   const userText = overrideReq ? overrideReq.userText : promptInput.value.trim();
   const attached = overrideReq ? overrideReq.attached.slice() : pendingAttachments.slice();
-  if ((!userText && attached.length === 0) || state.engineStatus !== "ready") return;
+  const isVideoCmd = /^\/(?:video|vid|animate)\b/i.test(userText);
+  const isImageCmd = /^\/(?:image|imagine|img)\b/i.test(userText);
+  const useVideoMode = overrideReq ? Boolean(overrideReq.videoMode) : (state.videoMode || isVideoCmd);
+  const useImageMode = !useVideoMode && (overrideReq ? Boolean(overrideReq.imageMode) : (state.imageMode || isImageCmd));
+  if (!userText && attached.length === 0) return;
+  if (!useImageMode && !useVideoMode && state.engineStatus !== "ready") return;
 
   if (!overrideReq) {
     pendingAttachments = [];
@@ -715,8 +767,9 @@ export async function sendPrompt(overrideReq = null) {
     retryBtn.className = "action-pill-btn primary";
     retryBtn.textContent = "Retry";
     retryBtn.addEventListener("click", () => {
-      if (state.isGenerating || state.engineStatus !== "ready") return;
-      sendPrompt({ userText, attached, prompt });
+      if (state.isGenerating) return;
+      if (!useImageMode && !useVideoMode && state.engineStatus !== "ready") return;
+      sendPrompt({ userText, attached, prompt, imageMode: useImageMode, videoMode: useVideoMode });
     });
     turn.actionsSlot.innerHTML = "";
     turn.actionsSlot.appendChild(retryBtn);
@@ -741,6 +794,7 @@ export async function sendPrompt(overrideReq = null) {
       ...(a.url ? { url: a.url } : {}),
       ...(!a.attachment_id && a.dataUrl ? { dataUrl: a.dataUrl } : {}),
     }));
+    const maxTokensSent = Number(maxTokensRange.value);
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -748,8 +802,10 @@ export async function sendPrompt(overrideReq = null) {
         request_id: requestId,
         prompt,
         display_text: userText,
+        image_mode: useImageMode,
+        video_mode: useVideoMode,
         attachments_meta: attachmentsMeta,
-        max_tokens: Number(maxTokensRange.value),
+        max_tokens: maxTokensSent,
         temperature: Number(tempRange.value),
       }),
     });
@@ -810,6 +866,18 @@ export async function sendPrompt(overrideReq = null) {
             if (turn.waitLabel) turn.waitLabel.textContent = "Thinking (processing prompt)...";
             composerStatus.textContent = "Thinking...";
             announcePhase("Thinking, processing prompt");
+          } else if (evt.phase === "generating_image") {
+            const stepTxt = evt.step > 0 ? `Creating image (step ${evt.step}/${evt.total_steps || 20})...` : "Starting offline image generator...";
+            if (turn.waitLabel) turn.waitLabel.textContent = stepTxt;
+            composerStatus.textContent = stepTxt;
+            liveSpeedBadge.textContent = evt.step > 0 ? `Step ${evt.step}/${evt.total_steps || 20}` : "Image Gen";
+            if (evt.step <= 1) announcePhase("Generating image");
+          } else if (evt.phase === "generating_video") {
+            const stepTxt = evt.step > 0 ? `Creating video clip (step ${evt.step}/${evt.total_steps || 15})...` : "Starting offline Wan 2.1 video generator...";
+            if (turn.waitLabel) turn.waitLabel.textContent = stepTxt;
+            composerStatus.textContent = stepTxt;
+            liveSpeedBadge.textContent = evt.step > 0 ? `Vid ${evt.step}/${evt.total_steps || 15}` : "Video Gen";
+            if (evt.step <= 1) announcePhase("Generating video");
           } else if (evt.phase === "prefill") {
             liveSpeedBadge.textContent = `Prefill ${evt.prefill_ms} ms`;
             if (turn.waitLabel) turn.waitLabel.textContent = "Writing response...";
@@ -837,8 +905,9 @@ export async function sendPrompt(overrideReq = null) {
               renderTelemetryBox(turn.telemetrySlot, evt.telemetry, planInfo, evt.stopped);
             }
           }
-          if (evt.stopped) {
-            announcePhase("Generation stopped");
+          const hitTokenCap = !useImageMode && !evt.stopped && evt.telemetry && evt.telemetry.decode_tokens >= Math.max(16, maxTokensSent - 1);
+          if (evt.stopped || hitTokenCap) {
+            announcePhase(evt.stopped ? "Generation stopped" : "Reached max reply length");
             const contBtn = document.createElement("button");
             contBtn.type = "button";
             contBtn.className = "action-pill-btn primary";
@@ -846,9 +915,9 @@ export async function sendPrompt(overrideReq = null) {
             contBtn.addEventListener("click", () => {
               if (state.isGenerating || state.engineStatus !== "ready") return;
               sendPrompt({
-                userText: "Continue from where you stopped.",
+                userText: "Continue",
                 attached: [],
-                prompt: "Please continue directly from where you stopped.",
+                prompt: "Please continue directly from where you left off without repeating earlier text.",
               });
             });
             turn.actionsSlot.innerHTML = "";
@@ -918,6 +987,28 @@ export function initChatBindings() {
     folderPicker.click();
   });
 
+  const toggleImageModeBtn = $("toggleImageModeBtn");
+  const toggleVideoModeBtn = $("toggleVideoModeBtn");
+  const imageModeCloseBtn = $("imageModeCloseBtn");
+  if (toggleImageModeBtn) {
+    toggleImageModeBtn.addEventListener("click", () => {
+      closeAttachMenu();
+      setImageMode(!state.imageMode);
+    });
+  }
+  if (toggleVideoModeBtn) {
+    toggleVideoModeBtn.addEventListener("click", () => {
+      closeAttachMenu();
+      setVideoMode(!state.videoMode);
+    });
+  }
+  if (imageModeCloseBtn) {
+    imageModeCloseBtn.addEventListener("click", () => {
+      setImageMode(false);
+      setVideoMode(false);
+    });
+  }
+
   visionWarnRemoveBtn.addEventListener("click", () => {
     pendingAttachments = pendingAttachments.filter((a) => a.kind !== "image");
     renderAttachStrip();
@@ -955,8 +1046,17 @@ export function initChatBindings() {
     });
   }
 
-  // Lightbox for full-size non-SVG photo preview
+  // Lightbox for full-size non-SVG photo preview + sanitized study diagrams
   document.addEventListener("click", (e) => {
+    const diagImg = e.target.closest("[data-diagram-zoom]");
+    if (diagImg) {
+      const diagSrc = diagImg.getAttribute("src") || "";
+      if (diagSrc.startsWith("data:image/svg+xml;base64,")) {
+        lightboxImg.src = diagSrc;
+        imageLightbox.classList.add("open");
+      }
+      return;
+    }
     const img = e.target.closest("[data-lightbox-src]");
     if (!img) return;
     const src = img.getAttribute("data-lightbox-src");
@@ -1080,8 +1180,34 @@ export function initChatBindings() {
   });
   sendBtn.addEventListener("click", () => sendPrompt());
 
-  // Event delegation for Copy buttons in code blocks + starter prompt cards
+  // Event delegation for Diagram buttons, Copy buttons in code blocks + starter prompt cards
   chatContainer.addEventListener("click", async (e) => {
+    const toggleSvgBtn = e.target.closest(".toggle-svg-code-btn");
+    if (toggleSvgBtn) {
+      const card = toggleSvgBtn.closest(".diagram-card");
+      if (card) {
+        const shown = card.classList.toggle("show-code");
+        toggleSvgBtn.textContent = shown ? "Hide Code" : "Code";
+      }
+      return;
+    }
+    const dlSvgBtn = e.target.closest(".dl-svg-btn");
+    if (dlSvgBtn) {
+      const pre = dlSvgBtn.closest(".diagram-card")?.querySelector("pre");
+      const raw = pre?.textContent || "";
+      if (raw) {
+        const blob = new Blob([raw], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `study_diagram_${Date.now()}.svg`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      }
+      return;
+    }
     const copyBtn = e.target.closest(".copy-btn");
     if (copyBtn) {
       const pre = copyBtn.closest(".code-block")?.querySelector("pre");

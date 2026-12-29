@@ -198,6 +198,9 @@
               <button class="model-switcher-item" id="quickBrowseModelsBtn" type="button" style="color:#a5b4fc; font-weight:600;">
                 <span>+ Search &amp; Install from HuggingFace...</span>
               </button>
+              <button class="model-switcher-item" id="quickOpenApiHubBtn" type="button" style="color:#67e8f9; font-weight:600;">
+                <span>+ Connect Gemini / Claude / ChatGPT or Share API...</span>
+              </button>
             </div>
           </div>
         </div>
@@ -282,10 +285,14 @@
               <button class="vision-warn-remove" id="visionWarnRemoveBtn" type="button">Remove photo</button>
             </div>
           </div>
+          <div class="image-mode-bar" id="imageModeBar">
+            <span id="mediaModeLabel"><strong>Create Image mode</strong> &bull; Offline Image Generator</span>
+            <button class="vision-warn-remove" id="imageModeCloseBtn" type="button" title="Return to Chat mode">&times; Chat mode</button>
+          </div>
           <div class="attach-strip" id="attachStrip"></div>
           <div class="composer-row">
             <div class="attach-wrap" id="attachWrap">
-              <button class="attach-btn" id="attachBtn" type="button" title="Attach files or folder" aria-haspopup="true" aria-expanded="false" aria-label="Attach files or folder">
+              <button class="attach-btn" id="attachBtn" type="button" title="Attach files, folder, or create image" aria-haspopup="true" aria-expanded="false" aria-label="Attach files, folder, or create image">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
                   <path d="M12 5v14M5 12h14"/>
                 </svg>
@@ -302,6 +309,18 @@
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
                   </svg>
                   <span>Folder</span>
+                </button>
+                <button class="attach-menu-item" id="toggleImageModeBtn" type="button" role="menuitem">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>
+                  </svg>
+                  <span>Create Image</span>
+                </button>
+                <button class="attach-menu-item" id="toggleVideoModeBtn" type="button" role="menuitem">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="5" width="14" height="14" rx="2" ry="2"/><polygon points="22 7 16 12 22 17 22 7"/>
+                  </svg>
+                  <span>Create Video</span>
                 </button>
               </div>
               <input type="file" id="filePicker" multiple hidden />
@@ -339,6 +358,7 @@
         <button class="modal-tab active" data-tab="features" type="button" role="tab" aria-selected="true">Features &amp; Chat</button>
         <button class="modal-tab" data-tab="optimize" type="button" role="tab" aria-selected="false">Auto-Optimization</button>
         <button class="modal-tab" data-tab="models" type="button" role="tab" aria-selected="false">Install &amp; Models</button>
+        <button class="modal-tab" data-tab="apihub" type="button" role="tab" aria-selected="false">API &amp; Remote Hub</button>
       </div>
       <div class="modal-body" id="settingsModalBody">
         <!-- Tab 1: Features & Chat -->
@@ -471,10 +491,25 @@
             </div>
           </div>
 
+          <!-- Persistent Download Queue Card -->
+          <div class="setting-card" id="dlQueueCard" style="display:none;">
+            <div class="setting-row">
+              <div class="setting-label" id="dlQueueTitle">Download Queue (0)</div>
+              <button class="dl-icon-btn danger" id="dlQueueClearBtn" type="button">Clear Queue</button>
+            </div>
+            <div id="dlQueueList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+
           <!-- Recommended Laptop Presets placed ABOVE Search HuggingFace -->
           <div class="setting-card" id="recommendedPresetsCard">
             <div class="setting-label">Recommended Laptop Presets (Qwen3-30B-A3B)</div>
             <div id="catalogModelsList" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <!-- Offline Image & Video Generation Models -->
+          <div class="setting-card" id="imageModelsCard">
+            <div class="setting-label">Offline Image &amp; Video Generation Models (stable-diffusion.cpp)</div>
+            <div id="imageModelsList" style="display:flex; flex-direction:column; gap:8px;"></div>
           </div>
 
           <div class="setting-card">
@@ -511,6 +546,145 @@
               </div>
             </div>
           </details>
+        </div>
+
+        <!-- Tab 4: API & Remote Hub (Cloud APIs + Offline-as-Online Server Export) -->
+        <div class="tab-pane" id="tab-apihub">
+          <div class="setting-card">
+            <div>
+              <div class="setting-label">Cloud API Integration (Gemini &bull; Claude &bull; ChatGPT)</div>
+              <div class="setting-sub">Keys stay strictly on your laptop in <code>api_keys.json</code> (gitignored). Saved providers appear directly in your Model Switcher.</div>
+            </div>
+
+            <!-- Google Gemini -->
+            <div class="api-provider-box">
+              <div class="setting-row">
+                <div class="setting-label">Google Gemini API</div>
+                <span class="fit-badge fit-stream" id="geminiStatusBadge">Not configured</span>
+              </div>
+              <div class="api-input-row">
+                <input class="field-input" id="geminiApiKeyInput" type="password" autocomplete="off" placeholder="AIzaSy... (Google AI Studio API key)" />
+                <button class="btn-mini" id="testGeminiBtn" type="button">Test</button>
+                <button class="dl-icon-btn danger" id="clearGeminiKeyBtn" type="button" title="Clear Gemini key">Clear</button>
+              </div>
+              <input class="field-input" id="geminiCustomModelInput" type="text" placeholder="Optional custom model ID (e.g. gemini-2.5-flash-preview)" style="font-size:12px;" />
+            </div>
+
+            <!-- Anthropic Claude -->
+            <div class="api-provider-box">
+              <div class="setting-row">
+                <div class="setting-label">Anthropic Claude API</div>
+                <span class="fit-badge fit-stream" id="claudeStatusBadge">Not configured</span>
+              </div>
+              <div class="api-input-row">
+                <input class="field-input" id="claudeApiKeyInput" type="password" autocomplete="off" placeholder="sk-ant-... (Anthropic API key)" />
+                <button class="btn-mini" id="testClaudeBtn" type="button">Test</button>
+                <button class="dl-icon-btn danger" id="clearClaudeKeyBtn" type="button" title="Clear Claude key">Clear</button>
+              </div>
+              <input class="field-input" id="claudeCustomModelInput" type="text" placeholder="Optional custom model ID (e.g. claude-sonnet-4-20250514)" style="font-size:12px;" />
+            </div>
+
+            <!-- OpenAI ChatGPT / Remote OpenAI-Compatible -->
+            <div class="api-provider-box">
+              <div class="setting-row">
+                <div class="setting-label">ChatGPT / OpenAI (or Another PC's Exported MoE Studio)</div>
+                <span class="fit-badge fit-stream" id="openaiStatusBadge">Not configured</span>
+              </div>
+              <div class="api-input-row">
+                <input class="field-input" id="openaiApiKeyInput" type="password" autocomplete="off" placeholder="sk-proj-... or another PC's sk-moe-... export key" />
+                <button class="btn-mini" id="testOpenaiBtn" type="button">Test &amp; Fetch</button>
+                <button class="dl-icon-btn danger" id="clearOpenaiKeyBtn" type="button" title="Clear OpenAI key">Clear</button>
+              </div>
+              <div class="field-grid">
+                <div>
+                  <div class="setting-sub">Base URL (default OpenAI, or paste another PC's <code>/v1</code> URL)</div>
+                  <input class="field-input" id="openaiBaseUrlInput" type="text" value="https://api.openai.com/v1" placeholder="https://api.openai.com/v1" style="font-size:12px;" />
+                </div>
+                <div>
+                  <div class="setting-sub">Optional Custom Model ID</div>
+                  <input class="field-input" id="openaiCustomModelInput" type="text" placeholder="e.g. gpt-4o or local-moe" style="font-size:12px;" />
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex; justify-content:flex-end;">
+              <button class="btn-primary" id="saveCloudKeysBtn" type="button">Save Cloud API Keys</button>
+            </div>
+          </div>
+
+          <!-- Remote API Export: Offline-as-Online Server -->
+          <div class="setting-card">
+            <div>
+              <div class="setting-label">API Export &mdash; Use This Offline PC as an Online API From Anywhere</div>
+              <div class="setting-sub">Exposes an OpenAI-compatible <code>/v1</code> endpoint protected by your Bearer key while keeping your desktop chats &amp; settings private.</div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Enable OpenAI-Compatible API Export (<code>/v1</code>)</div>
+                <div class="setting-sub">Serves <code>/v1/models</code>, <code>/v1/chat/completions</code>, and <code>/v1/images/generations</code></div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="optExportEnabled" />
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Allow Same Wi-Fi / LAN Computers</div>
+                <div class="setting-sub">Lets other laptops/phones on your Wi-Fi connect using your LAN URL + API key</div>
+              </div>
+              <input class="toggle-switch" type="checkbox" id="optExportLanEnabled" />
+            </div>
+
+            <div class="api-provider-box">
+              <div class="setting-sub">Your Server Bearer API Key (required by remote computers)</div>
+              <div class="api-input-row">
+                <input class="field-input mono-ro" id="exportApiKeyDisplay" type="text" readonly value="sk-moe-..." />
+                <button class="btn-mini" id="copyExportKeyBtn" type="button">Copy Key</button>
+                <button class="dl-icon-btn" id="regenExportKeyBtn" type="button">Regenerate</button>
+              </div>
+            </div>
+
+            <div class="api-provider-box">
+              <div class="setting-sub">1. This PC / Local Apps (Cursor, Continue, Python)</div>
+              <div class="api-input-row">
+                <input class="field-input mono-ro" id="exportLocalUrlDisplay" type="text" readonly value="http://127.0.0.1:7860/v1" />
+                <button class="btn-mini" id="copyLocalUrlBtn" type="button">Copy</button>
+              </div>
+              <div class="setting-sub" style="margin-top:4px;">2. Same Wi-Fi / Home Network URL</div>
+              <div class="api-input-row">
+                <input class="field-input mono-ro" id="exportLanUrlDisplay" type="text" readonly value="http://192.168.0.0:7860/v1" />
+                <button class="btn-mini" id="copyLanUrlBtn" type="button">Copy</button>
+              </div>
+            </div>
+
+            <div class="api-provider-box">
+              <div class="setting-row" style="flex-wrap:wrap;">
+                <div>
+                  <div class="setting-label">3. Public Internet HTTPS Tunnel (Use From Anywhere)</div>
+                  <div class="setting-sub" id="tunnelStatusText">Offline &bull; Zero-account Cloudflare Quick Tunnel (works from anywhere while this PC is online)</div>
+                </div>
+                <div style="display:flex; gap:6px; flex-shrink:0;">
+                  <button class="btn-primary" id="startTunnelBtn" type="button">Start Public URL</button>
+                  <button class="dl-icon-btn danger" id="stopTunnelBtn" type="button" style="display:none;">Stop Tunnel</button>
+                </div>
+              </div>
+              <div class="api-input-row" id="exportPublicUrlRow" style="display:none;">
+                <input class="field-input mono-ro" id="exportPublicUrlDisplay" type="text" readonly value="" />
+                <button class="btn-mini" id="copyPublicUrlBtn" type="button">Copy Public URL</button>
+              </div>
+            </div>
+
+            <details class="advanced-details">
+              <summary>Ready-to-Paste Code for Your Other Computer (Python / curl / MoE Studio)</summary>
+              <div class="advanced-body" style="display:flex; flex-direction:column; gap:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                  <span class="setting-sub">Works with standard <code>openai</code> SDK, <code>curl</code>, or another PC's Local MoE Studio:</span>
+                  <button class="btn-mini" id="copyExportSnippetBtn" type="button">Copy Snippet</button>
+                </div>
+                <pre class="api-snippet-pre" id="exportCodeSnippet"></pre>
+              </div>
+            </details>
+          </div>
         </div>
       </div>
     </div>

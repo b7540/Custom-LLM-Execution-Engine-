@@ -14,12 +14,17 @@ __pycache__/
 *.so
 *.pdb
 
-# GGUF model weights & downloads
+# GGUF & image-generation model weights & downloads
 models_gguf/
+models_image/
 *.gguf
+*.safetensors
 *.gguf.part
+*.safetensors.part
 *.part.json
 *.part.url
+download_queue.json
+download_queue.json.bak
 
 # Downloaded local runtime binaries (e.g. llama.cpp)
 bin/
@@ -31,6 +36,8 @@ chat_history.json
 chat_history.json.bak
 ui_prefs.json
 ui_prefs.json.bak
+api_keys.json
+api_keys.json.bak
 storage_cold_pool/
 expert_profiles.json
 user_memory.json
